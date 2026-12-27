@@ -52,20 +52,23 @@ fn root() -> AnyElement {
         Ok(db) => db,
         Err(e) => return text(format!("无法打开本地资料库：{e}")).into_element(),
     };
-    let a = State::new(db);
+    layout(State::new(db))
+}
+
+pub(crate) fn layout(a: State) -> AnyElement {
     on_key("ctrl+r", move |_| {
-        if !a.online.get_untracked() {
+        if !a.login.get_untracked() {
             a.refresh()
         }
     });
     on_key("ctrl+n", move |_| {
-        if !a.online.get_untracked() {
+        if !a.login.get_untracked() {
             a.begin(true)
         }
     });
     for (key, step) in [("alt+down", 1), ("alt+up", -1)] {
         on_key(key, move |_| {
-            if !a.online.get_untracked() {
+            if !a.login.get_untracked() {
                 a.move_by(step)
             }
         });
@@ -74,25 +77,18 @@ fn root() -> AnyElement {
         .flex_1()
         .bg(BG)
         .child(when(
-            move || !a.online.get(),
-            move || {
-                view()
-                    .flex_1()
-                    .child(when(
-                        move || a.adding.get(),
-                        move || dynamic(move || add_bar(a)),
-                    ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_1()
-                            .child(sidebar(a))
-                            .child(middle(a))
-                            .child(reader(a)),
-                    )
-            },
+            move || a.adding.get(),
+            move || dynamic(move || add_bar(a)),
         ))
-        .child(when(move || a.online.get(), move || feedly_page(a)))
+        .child(
+            view()
+                .flex_row()
+                .flex_1()
+                .child(sidebar(a))
+                .child(middle(a))
+                .child(reader(a)),
+        )
+        .child(when(move || a.login.get(), move || login_dialog(a)))
         .child(
             view()
                 .h(px(30.))
@@ -167,6 +163,7 @@ fn line_input(draft: Signal<String>, placeholder: &'static str, a: State) -> Any
 }
 fn add_bar(a: State) -> AnyElement {
     let edit = a.editing.get().is_some();
+    let remote = a.remote_add.get();
     view()
         .flex_row()
         .items_center()
@@ -178,6 +175,8 @@ fn add_bar(a: State) -> AnyElement {
         .child(
             text(if edit {
                 "编辑本地订阅"
+            } else if remote {
+                "添加 Feedly 订阅"
             } else {
                 "添加本地订阅"
             })
@@ -188,17 +187,22 @@ fn add_bar(a: State) -> AnyElement {
             a.draft,
             if edit {
                 "订阅名称"
+            } else if remote {
+                "输入 RSS 或 Atom 订阅源网址"
             } else {
                 "输入网站或订阅源网址"
             },
             a,
         ))
-        .child(
-            view()
-                .w(px(178.))
-                .flex_row()
-                .child(line_input(a.folder, "文件夹（可选）", a)),
-        )
+        .child(view().w(px(178.)).flex_row().child(line_input(
+            a.folder,
+            if remote {
+                "Feedly 文件夹（必填）"
+            } else {
+                "文件夹（可选）"
+            },
+            a,
+        )))
         .child(action(
             if edit { "保存" } else { "订阅" },
             true,
@@ -309,6 +313,41 @@ fn sidebar(a: State) -> AnyElement {
                     0,
                     color,
                 ));
+                if remote {
+                    let connected = a.connected();
+                    let mut actions = view().pl_2().pt_1();
+                    if connected {
+                        actions = actions
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(action("同步 Feedly", false, move || a.sync()))
+                                    .child(action("断开", false, move || a.disconnect())),
+                            )
+                            .child(action("添加 Feedly 订阅", false, move || {
+                                if !a.busy.get_untracked() {
+                                    a.begin(true);
+                                    a.remote_add.set(true)
+                                }
+                            }));
+                    } else {
+                        actions = actions.child(action("登录 Feedly", false, move || {
+                            if !a.busy.get_untracked() {
+                                a.begin(false);
+                                a.login.set(true);
+                            } else {
+                                a.status.set("请等待当前操作完成后再登录".into())
+                            }
+                        }));
+                    }
+                    if a.cached() {
+                        actions = actions.child(action("清除 Feedly 缓存", false, move || {
+                            a.remove(None)
+                        }))
+                    }
+                    items.push(actions.into_element());
+                }
                 let mut group = String::new();
                 for feed in feeds.iter().filter(|f| f.remote == remote) {
                     if group != feed.folder {
@@ -342,22 +381,6 @@ fn sidebar(a: State) -> AnyElement {
                                 feed.unread,
                                 if feed.error.is_empty() { color } else { GOLD },
                             ))
-                            .into_element(),
-                    );
-                }
-                if remote {
-                    items.push(
-                        view()
-                            .pl_2()
-                            .pt_1()
-                            .self_start()
-                            .child(action("登录 / 同步 Feedly", false, move || {
-                                if !a.busy.get_untracked() {
-                                    a.online.set(true);
-                                    a.begin(false);
-                                    a.status.set("请在 Feedly 登录后点击同步".into())
-                                }
-                            }))
                             .into_element(),
                     );
                 }
@@ -547,6 +570,10 @@ fn middle(a: State) -> AnyElement {
                                     }))
                                     .into_element(),
                             )
+                        } else if a.connected() {
+                            controls.push(action("从 Feedly 文件夹移除", false, move || {
+                                a.remove_remote(f.clone())
+                            }));
                         }
                     }
                     controls
@@ -720,23 +747,86 @@ fn reader(a: State) -> AnyElement {
         .into_element()
 }
 
-fn feedly_page(a: State) -> AnyElement {
-    let site = signal(String::from("正在打开 Feedly…"));
-    view().flex_1()
-        .child(view().flex_row().gap_2().h(px(58.)).items_center().px_3().border_b_1().border_color(EDGE)
-            .child(action("← 阅读器",false,move||if !a.busy.get_untracked(){a.online.set(false);a.status.set("就绪".into())}))
-            .child(action("后退",false,move||a.web.go_back()))
-            .child(action("重新载入",false,move||a.web.reload()))
-            .child(text(move||site.get()).flex_1().number_of_lines(1).text_color(DIM).text_size(px(13.)))
-            .child(action("清除本地缓存",false,move||a.remove(None)))
-            .child(action("同步到阅读器",true,move||a.sync())))
-        .child(text("通过 Feedly 网页登录。同步会下载最近文章并提交待同步的已读和星标更改。请在网页中管理订阅或退出账户。")
-            .text_size(px(13.)).text_color(DIM).px_4().py_2())
-        .child(web_view(feedly::HOME)
-            .allow_navigation(["feedly.com","*.feedly.com","accounts.google.com","appleid.apple.com","login.microsoftonline.com","www.facebook.com"])
-            .element_ref(&a.web).flex_1()
-            .on_navigation_state_change(move|n:&WebNavigation|{
-                site.set(url::Url::parse(&n.url).map(|u|u.origin().ascii_serialization()).unwrap_or_default());
-            }).on_error(move|_:&str|a.status.set("无法打开网页，请检查网络和 Edge WebView2 Runtime".into())))
+fn login_dialog(a: State) -> AnyElement {
+    let site = signal("正在打开 Feedly…".to_owned());
+    let message = signal(String::new());
+    let header = view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .child(
+            text("登录 Feedly")
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(17.))
+                .text_color(INK),
+        )
+        .child(
+            text(move || site.get())
+                .number_of_lines(1)
+                .text_color(DIM)
+                .text_size(px(13.))
+                .flex_1(),
+        );
+    let login = native(feedly::LOGIN_COMPONENT)
+        .flex_1()
+        .focusable(true)
+        .element_ref(&a.web)
+        .on_native_event(move |event: &NativeEvent| match &*event.name {
+            "origin" => {
+                site.set(event.data.as_str().unwrap_or_default().to_owned());
+                message.set(String::new());
+            }
+            "failure" => message.set(event.data.as_str().unwrap_or("无法登录").to_owned()),
+            "authorized" => {
+                #[cfg(windows)]
+                if let Some(session) = event.data.as_u64().and_then(feedly::login::take) {
+                    a.connect(session)
+                }
+            }
+            _ => {}
+        });
+    let confirm = action("登录完成，允许同步", true, move || {
+        if feedly::at_feedly(&site.get_untracked()) {
+            a.web.command("authorize", serde_json::Value::Null)
+        } else {
+            message.set("请先完成登录并返回 feedly.com".into())
+        }
+    });
+    let actions = view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            text(move || message.get())
+                .text_size(px(13.))
+                .text_color(GOLD)
+                .flex_1(),
+        )
+        .child(action("取消", false, move || a.login.set(false)))
+        .child(confirm);
+    let notice =
+        "确认后将关闭登录窗口。阅读器仅在内存中使用 Feedly Cookie，同步文章并提交已读和星标更改。";
+    let panel = view()
+        .h(percentage(0.92))
+        .w(percentage(0.78))
+        .bg(BG)
+        .rounded(px(10.))
+        .p_4()
+        .gap_2()
+        .child(header)
+        .child(login)
+        .child(text(notice).text_color(DIM).text_size(px(13.)))
+        .child(actions);
+    nsh_base::dialog()
+        .auto_focus(false)
+        .on_cancel(move || a.login.set(false))
+        .child(
+            view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x10172688))
+                .child(panel),
+        )
         .into_element()
 }

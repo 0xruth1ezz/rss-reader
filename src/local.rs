@@ -1,17 +1,17 @@
 use crate::db::{Article, Feed};
 use anyhow::{Context, Result, bail, ensure};
-use std::{sync::LazyLock, time::Duration};
+use std::time::Duration;
 use ureq::ResponseExt;
 use url::Url;
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
-static HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| {
+fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
-        .user_agent("NetNewsWire-Windows/0.1")
+        .user_agent("NetNewsWire-Windows/0.2")
         .build()
         .into()
-});
+}
 
 pub fn web_url(s: &str) -> Result<Url> {
     let mut url = Url::parse(s.trim()).context("请输入完整的网址")?;
@@ -119,7 +119,7 @@ fn discover(url: &str, bytes: &[u8]) -> Option<Url> {
 pub fn fetch(mut f: Feed, adding: bool) -> Result<(Feed, Vec<Article>)> {
     let mut allow_discovery = adding;
     loop {
-        let mut req = HTTP.get(web_url(&f.key)?.as_str());
+        let mut req = agent().get(web_url(&f.key)?.as_str());
         if !f.etag.is_empty() {
             req = req.header("If-None-Match", &f.etag)
         }

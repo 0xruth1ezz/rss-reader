@@ -90,11 +90,16 @@ fn feedly_queue_is_account_bound() {
     assert!(db.article(id).unwrap().star);
     let dirty = db.pending(true, true).unwrap();
     assert_eq!(dirty, ["123"]);
+    assert!(!db.remove_remote(&feeds[0].key, "").unwrap());
+    assert_eq!(db.account().unwrap(), "one");
     db.mark(&[id], true, false).unwrap();
     db.ack(true, true, &dirty).unwrap();
     assert_eq!(db.pending(true, false).unwrap(), ["123"]);
     db.ack(true, false, &dirty).unwrap();
     assert!(db.pending(true, false).unwrap().is_empty());
+    assert!(!db.remove_remote(&feeds[0].key, "different").unwrap());
+    assert!(db.remove_remote(&feeds[0].key, "").unwrap());
+    assert!(db.article(id).is_err());
     db.forget().unwrap();
     assert!(db.feeds().unwrap().is_empty());
     db.check_account("two").unwrap();
@@ -187,9 +192,11 @@ fn desktop_reading_flow() {
     app.wait_for("★ 已星标").unwrap();
     app.press("标为未读").unwrap();
     app.wait_for("标为已读").unwrap();
-    app.press("登录 / 同步 Feedly").unwrap();
-    app.wait_for("同步到阅读器").unwrap();
-    app.press("← 阅读器").unwrap();
+    app.press("登录 Feedly").unwrap();
+    app.wait_for("登录完成，允许同步").unwrap();
+    app.press("登录完成，允许同步").unwrap();
+    app.wait_for("请先完成登录并返回 feedly.com").unwrap();
+    app.press("取消").unwrap();
     app.wait_for("Reading test").unwrap();
 }
 

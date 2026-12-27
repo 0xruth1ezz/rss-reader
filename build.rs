@@ -44,8 +44,8 @@ fn main() {
     ] {
         ico.extend(n.to_le_bytes());
     }
-    for line in rgba.chunks_exact(256).rev() {
-        for p in line.chunks_exact(4) {
+    for line in rgba.as_chunks::<256>().0.iter().rev() {
+        for p in line.as_chunks::<4>().0 {
             ico.extend([p[2], p[1], p[0], p[3]])
         }
     }

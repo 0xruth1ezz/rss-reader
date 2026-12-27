@@ -18,23 +18,28 @@
 | 快捷键 | 操作 |
 | --- | --- |
 | Ctrl + N | 添加本地订阅 |
-| Ctrl + R | 刷新本地订阅 |
+| Ctrl + R | 刷新本地订阅和已连接的 Feedly 账户 |
 | Alt + ↑ / ↓ | 上一篇 / 下一篇 |
 
-## Feedly 网页会话（实验性）
+## Feedly 原生同步（实验性）
 
-从「登录 / 同步 Feedly」打开 nsh WebView2。在 Feedly 完成登录，确认顶部显示 `https://feedly.com` 后点击「同步到阅读器」。再次点击同步会提交本机待同步的已读、未读、星标与取消星标操作。订阅的增删在 Feedly 网页内进行。
+WebView2 只用于登录。订阅列表、文章和操作按钮都在 nsh 三栏界面中。后续 HTTP 请求由 Rust 客户端发出，不需要打开网页或运行网页同步脚本。
 
-- WebView2 自行保存和发送 Cookie。仅在用户发起同步时，应用在 Feedly 顶层页面内通过同源请求访问 profile、collections、streams/contents 和 markers。程序不提取 Cookie、密码、浏览器令牌或其他客户端的密钥。
-- 同步依赖 Feedly 接受网页会话，未获官方 API 兼容性保证。部分登录提供方会限制嵌入式浏览器。若返回 401、403、登录页或其他不兼容响应，应用会报告错误。登录成功不代表接口接受 Cookie，此时仍可在 Feedly 网页中阅读，也可将自行导出的 OPML 导入本地。
-- 每次同步最多请求 10 页，每页请求最近 10 篇文章，每篇最多读取 24,000 个 UTF-16 代码单元的正文。只导入能匹配订阅列表的文章。同一源属于多个文件夹时显示第一个文件夹。远端取消订阅不会删除本地已缓存的旧数据。
-- 本机只关联一个 Feedly 账户。切换账号前先同步需要保留的更改，在网页中退出，再选择「清除本地缓存」。该操作会丢弃本地 Feedly 文章与待同步操作，不会删除本地订阅，也不会注销网页会话。
-- 真实账户登录、Cookie 授权及在线读写仍需在 Windows 验证。模拟测试只覆盖会话边界、请求格式和本地同步逻辑。
+1. 在侧栏选择「登录 Feedly」，在独立的 InPrivate 窗口中完成登录。确认顶部显示 `https://feedly.com` 后，点击「登录完成，允许同步」。选择「取消」会关闭窗口，应用不会接收会话。
+2. 确认后，客户端接收此次登录中适用于 Feedly API 的安全 Cookie，随即关闭 WebView2。客户端验证账户，下载订阅与文章，再提交该账户待同步的已读和星标操作。底部状态栏显示结果。
+3. 连接期间，点击「同步 Feedly」可立即同步。点击「刷新」或按 Ctrl + R 会同时刷新本地订阅。阅读器每 15 分钟自动刷新。离线时对已读和星标的修改保留在本机，待下次成功同步时提交。
+4. 用「添加 Feedly 订阅」填写订阅源网址与文件夹名称。若找不到对应文件夹，应用会尝试在 Feedly 创建它。选中订阅后可用「从 Feedly 文件夹移除」。确认移除会修改远端文件夹并清除该源的本地缓存，仍有未提交的修改时会保留缓存。
+5. 「断开」会丢弃本机临时会话，保留已下载的文章和待同步操作。退出程序后再次连接需要重新登录。切换账户前，先同步需要保留的操作，再选择「清除 Feedly 缓存」。清除操作只删除本机 Feedly 缓存和待同步更改，不改变远端账户和本地 RSS 订阅。
+
+**兼容性限制**　目前未用真实账户验证 Windows 登录和在线读写。部分身份提供商会限制嵌入式登录。即使网页登录成功，Feedly 也可能要求额外的 API 授权。遇到 401、403、跳转、登录页或账户不匹配时，客户端停止同步并提示原因，保留本地数据。此版本不包含 Feedly 客户端密钥，也不会更改账户权限。
+
+- 登录控件只读取当前应用独立窗口中适用于 `https://feedly.com/v3/` 的 Secure Cookie。客户端仅在内存中保存会话，只访问上述 API 路径，不跟随重定向。不会读取系统浏览器的配置、密码或第三方登录站点的 Cookie。本地 RSS 请求使用独立的 HTTP 客户端。
+- 每次请求最近 4 页，每页最多 25 篇。每篇正文取前 96,000 字节并保留完整的 UTF-8 字符。只导入能匹配订阅列表的文章。同一订阅在多个文件夹中时显示首个文件夹。在其他客户端取消订阅不会自动删除此处的旧缓存。
 
 ## 数据位置
 
 - SQLite 资料库位于 `%LOCALAPPDATA%\rss-reader\NetNewsWire\data\library.sqlite`。订阅链接和文章保存在本机，未单独加密。
-- WebView2 独立配置目录位于 `%LOCALAPPDATA%\io.github.0xruth1ezz.rssreader\WebView2`。请勿分享该目录。完全关闭应用之后再备份或移除本地数据。
+- WebView2 使用 `%LOCALAPPDATA%\rss-reader\NetNewsWire\cache\SignIn` 下的独立环境。升级自 0.1 的用户可能仍有旧的 `%LOCALAPPDATA%\io.github.0xruth1ezz.rssreader\WebView2` 目录，0.2 不会读取或删除它。请勿分享这些目录，备份或清理前请完全关闭应用。
 
 ## 从源码构建
 
@@ -45,24 +50,24 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 .\target\x86_64-pc-windows-msvc\release\netnewswire-windows.exe
 ```
 
-MSVC 版本由 nsh 静态链接 WebView2 Loader。使用 LLVM-MinGW 交叉编译的便携版依赖同目录下的 Microsoft x64 WebView2Loader.dll。两者都需要安装 WebView2 Runtime 才能访问 Feedly。
+MSVC 版本静态链接 WebView2 Loader。使用 LLVM-MinGW 交叉编译的便携版依赖同目录下的 Microsoft x64 WebView2Loader.dll。两者都需要安装 WebView2 Runtime 才能访问 Feedly。
 
 ## 测试
 
 ```sh
 cargo fmt --check
 cargo test --locked
-node --test tests/feedly.test.mjs
 ```
 
-Rust 测试使用临时数据库、本机 HTTP 测试源和 nsh Headless 驱动。JavaScript 测试使用 Node.js 22 或更新版本的内置测试框架及模拟响应，无需真实 Feedly 账户。Node.js 仅用于测试。
+Rust 测试使用临时数据库、本机 HTTP 测试源和 nsh Headless 驱动。Feedly 测试使用虚构的 Cookie 和内存中的 HTTP 响应，检查请求范围、分页、订阅变更、标记提交、会话失效和缓存保留。测试不会连接真实账户。
 
 ## 实现与来源
 
-- `src/ui.rs` 定义三栏视图、工具栏、原生正文和 WebView2 宿主。
+- `src/ui.rs` 定义三栏视图、工具栏、原生正文和登录弹窗。
 - `src/state.rs` 协调界面、异步网络操作、OPML 和刷新。
 - `src/db.rs` 保存订阅、文章和待确认的状态更新。
 - `src/local.rs` 处理订阅发现、解析、正文过滤和 OPML。
-- `src/feedly.rs` 与 `src/feedly.js` 实现会话内同步。接口字段和标记语义参考 [NetNewsWire 的 Feedly 模块](https://github.com/Ranchero-Software/NetNewsWire/tree/main/Modules/Account/Sources/Account/Feedly)。原项目许可见 [LICENSE-NetNewsWire](LICENSE-NetNewsWire)。
+- `src/feedly/login.rs` 实现 Windows 登录控件和临时会话交接。
+- `src/feedly.rs` 实现原生 HTTP 客户端和同步。接口字段和标记语义参考 [NetNewsWire 的 Feedly 模块](https://github.com/Ranchero-Software/NetNewsWire/tree/main/Modules/Account/Sources/Account/Feedly)。原项目许可见 [LICENSE-NetNewsWire](LICENSE-NetNewsWire)。
 
 当前实现覆盖核心阅读流程，尚未实现上游的全部功能。

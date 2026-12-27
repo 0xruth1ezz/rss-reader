@@ -21,7 +21,9 @@ pub struct State {
     pub draft: Signal<String>,
     pub folder: Signal<String>,
     pub busy: Signal<bool>,
-    pub online: Signal<bool>,
+    pub login: Signal<bool>,
+    pub remote_add: Signal<bool>,
+    session: Signal<Option<feedly::Session>>,
     pub web: ElementRef,
     pub list: ElementRef,
     pub page: ElementRef,
@@ -43,7 +45,9 @@ impl State {
             draft: signal(String::new()),
             folder: signal(String::new()),
             busy: signal(false),
-            online: signal(false),
+            login: signal(false),
+            remote_add: signal(false),
+            session: signal_with(None, SignalEquals::Never),
             web: element_ref(),
             list: element_ref(),
             page: element_ref(),
@@ -51,7 +55,7 @@ impl State {
         };
         a.reload();
         set_interval(Duration::from_secs(900), move || {
-            if !a.online.get_untracked() {
+            if !a.login.get_untracked() {
                 a.refresh()
             }
         });
@@ -92,10 +96,6 @@ impl State {
         }
     }
     pub fn choose(self, filter: Filter) {
-        if self.online.get_untracked() && self.busy.get_untracked() {
-            return;
-        }
-        self.online.set(false);
         self.filter.set(filter);
         self.selection.set(None);
         self.query.set(String::new());
@@ -136,12 +136,14 @@ impl State {
         }
     }
     pub fn begin(self, enabled: bool) {
+        self.remote_add.set(false);
         self.editing.set(None);
         self.draft.set(String::new());
         self.folder.set(String::new());
         self.adding.set(enabled);
     }
     pub fn edit(self, feed: Feed) {
+        self.remote_add.set(false);
         self.editing.set(Some(feed.key));
         self.draft.set(feed.name);
         self.folder.set(feed.folder);
@@ -171,6 +173,22 @@ impl State {
             key = format!("https://{key}")
         }
         let folder = self.folder.get_untracked().trim().to_owned();
+        if self.remote_add.get_untracked() {
+            self.start("正在添加 Feedly 订阅…", async move {
+                let session = self.session.get_untracked().context("请先登录 Feedly")?;
+                anyhow::ensure!(!folder.is_empty(), "请填写 Feedly 文件夹名称");
+                let key = format!("feed/{}", local::web_url(&key)?);
+                feedly::subscription(session.clone(), self.db().account()?, key, folder, true)
+                    .await?;
+                self.begin(false);
+                feedly::sync(self.db(), session)
+                    .await
+                    .context("订阅请求已提交，刷新失败")?;
+                self.choose(Filter::Account(true));
+                Ok("已提交 Feedly 订阅".into())
+            });
+            return;
+        }
         self.start("正在查找订阅源…", async move {
             let (feed, items) = blocking(move || {
                 local::fetch(
@@ -205,6 +223,12 @@ impl State {
         self.status.set(label.to_owned());
         self.run(async move {
             let result = task.await;
+            if result
+                .as_ref()
+                .is_err_and(|e| e.is::<feedly::AuthRequired>())
+            {
+                self.session.set(None);
+            }
             self.busy.set(false);
             self.reload();
             self.status.set(result?);
@@ -212,45 +236,139 @@ impl State {
         })
     }
     pub fn refresh(self) {
+        if self.busy.get_untracked() || self.login.get_untracked() {
+            return;
+        }
         let feeds = self
             .feeds
             .with_untracked(|fs| fs.iter().filter(|f| !f.remote).cloned().collect::<Vec<_>>());
-        if feeds.is_empty() {
+        let session = self.session.get_untracked();
+        if feeds.is_empty() && session.is_none() {
             return;
         }
-        self.start("正在刷新本地订阅…", async move {
-            let mut failed = 0;
-            for chunk in feeds.chunks(4) {
-                let handles = chunk
-                    .iter()
-                    .cloned()
-                    .map(|f| blocking(move || local::fetch(f, false)))
-                    .collect::<Vec<_>>();
-                for (f, handle) in chunk.iter().zip(handles) {
-                    match handle.await? {
-                        Ok((feed, items)) => self.db().update(&feed, &items)?,
-                        Err(e) => {
-                            failed += 1;
-                            self.db().failed(&f.key, &format!("{e:#}"))?;
-                        }
-                    }
-                }
-                self.reload()
+        self.start("正在刷新订阅…", async move {
+            let remote = if let Some(session) = session {
+                Some(feedly::sync(self.db(), session).await)
+            } else {
+                None
+            };
+            let mut messages = vec![];
+            if !feeds.is_empty() {
+                messages.push(self.refresh_local(feeds).await?)
             }
-            Ok(format!(
-                "{}  已刷新 {} 个本地订阅，{} 个失败",
-                chrono::Local::now().format("%H:%M"),
-                feeds.len() - failed,
-                failed
-            ))
+            if let Some(result) = remote {
+                messages.push(format!("已同步 Feedly 最近 {} 篇文章", result?))
+            }
+            Ok(messages.join("  ·  "))
         });
     }
-    pub fn sync(self) {
-        self.start("正在通过 Feedly 网页会话同步…", async move {
-            let n = feedly::sync(self.db(), self.web).await?;
-            self.online.set(false);
+    async fn refresh_local(self, feeds: Vec<Feed>) -> Result<String> {
+        let mut failed = 0;
+        for chunk in feeds.chunks(4) {
+            let handles = chunk
+                .iter()
+                .cloned()
+                .map(|f| blocking(move || local::fetch(f, false)))
+                .collect::<Vec<_>>();
+            for (f, handle) in chunk.iter().zip(handles) {
+                match handle.await? {
+                    Ok((feed, items)) => self.db().update(&feed, &items)?,
+                    Err(e) => {
+                        failed += 1;
+                        self.db().failed(&f.key, &format!("{e:#}"))?;
+                    }
+                }
+            }
+            self.reload()
+        }
+        Ok(format!(
+            "{}  已刷新 {} 个本地订阅，{} 个失败",
+            chrono::Local::now().format("%H:%M"),
+            feeds.len() - failed,
+            failed
+        ))
+    }
+    pub fn connected(self) -> bool {
+        self.session.with(Option::is_some)
+    }
+    pub fn cached(self) -> bool {
+        self.db().account().is_ok()
+    }
+    pub fn connect(self, session: feedly::Session) {
+        if !self.login.get_untracked() {
+            return;
+        }
+        self.login.set(false);
+        self.start("正在验证 Feedly 账户并同步…", async move {
+            let n = feedly::sync(self.db(), session.clone()).await?;
+            self.session.set(Some(session));
             self.choose(Filter::Account(true));
-            Ok(format!("已同步 Feedly 最近 {n} 篇文章"))
+            Ok(format!("已连接 Feedly，已同步最近 {n} 篇文章"))
+        })
+    }
+    pub fn disconnect(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.session.set(None);
+        if self.remote_add.get_untracked() {
+            self.begin(false)
+        }
+        self.status
+            .set("已断开 Feedly，保留本机缓存与待同步更改".into())
+    }
+    pub fn sync(self) {
+        if let Some(session) = self.session.get_untracked() {
+            self.start("正在同步 Feedly…", async move {
+                let n = feedly::sync(self.db(), session).await?;
+                Ok(format!("已同步 Feedly 最近 {n} 篇文章"))
+            })
+        }
+    }
+    pub fn remove_remote(self, feed: Feed) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let answer = nsh_base::alert_dialog()
+            .title(format!(
+                "从 Feedly 文件夹「{}」移除「{}」并清除该源的本地文章？",
+                feed.folder, feed.name
+            ))
+            .cancel("no", "取消")
+            .destructive("yes", "移除")
+            .show();
+        self.run(async move {
+            if answer
+                .await
+                .is_ok_and(|a| a.action.as_deref() == Some("yes"))
+            {
+                self.start("正在移除 Feedly 订阅…", async move {
+                    let session = self.session.get_untracked().context("请先登录 Feedly")?;
+                    let db = self.db();
+                    let user = db.account()?;
+                    feedly::sync(db.clone(), session.clone()).await?;
+                    feedly::subscription(
+                        session.clone(),
+                        user,
+                        feed.key.clone(),
+                        feed.folder.clone(),
+                        false,
+                    )
+                    .await?;
+                    let removed = db.remove_remote(&feed.key, &feed.folder)?;
+                    self.choose(Filter::Account(true));
+                    feedly::sync(db, session)
+                        .await
+                        .context("移除请求已提交，刷新失败")?;
+                    Ok(if removed {
+                        "已从 Feedly 文件夹移除"
+                    } else {
+                        "已提交移除请求，本地仍有变更，已保留缓存"
+                    }
+                    .into())
+                });
+            }
+            Ok(())
         })
     }
     pub fn remove(self, key: Option<String>) {
@@ -260,7 +378,7 @@ impl State {
         let title = if key.is_some() {
             "取消订阅并移除此源的本地文章？"
         } else {
-            "清除 Feedly 缓存与待同步更改？网页账户请在 Feedly 内退出。"
+            "断开 Feedly 并清除本地 Feedly 文章与待同步更改？"
         };
         let answer = nsh_base::alert_dialog()
             .title(title)
@@ -276,7 +394,8 @@ impl State {
                 if let Some(k) = key {
                     self.db().delete(&k)?
                 } else {
-                    self.db().forget()?
+                    self.db().forget()?;
+                    self.disconnect()
                 }
                 self.choose(Filter::All);
                 self.reload();

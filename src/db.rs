@@ -221,6 +221,20 @@ impl Library {
         tx.commit()?;
         Ok(())
     }
+    pub fn account(&self) -> Result<String> {
+        Ok(self
+            .0
+            .query_row("SELECT id FROM account LIMIT 1", [], |r| r.get(0))?)
+    }
+    // Only called after explicit confirmation and a successful remote change.
+    // Keep the cache if a mark was made while the request was in flight.
+    pub fn remove_remote(&self, key: &str, folder: &str) -> Result<bool> {
+        Ok(self.0.execute(
+            "DELETE FROM feeds WHERE remote=1 AND key=?1 AND folder=?2
+        AND NOT EXISTS(SELECT 1 FROM articles WHERE feed=?1 AND (dirty_read OR dirty_star))",
+            [key, folder],
+        )? == 1)
+    }
     pub fn check_account(&self, id: &str) -> Result<()> {
         ensure!(!id.is_empty() && id.len() < 256, "无效的 Feedly 账户");
         let different: bool = self.0.query_row(

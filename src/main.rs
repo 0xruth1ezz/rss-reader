@@ -13,9 +13,15 @@ mod ui;
 #[cfg(windows)]
 fn main() -> impl std::process::Termination {
     use nsh_platform_windows as platform;
+    let components = platform::Components::default();
+    components.register(
+        feedly::LOGIN_COMPONENT,
+        std::rc::Rc::new(feedly::login::create),
+    );
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<ui::App>()),
         platform::AppOptions {
+            components,
             title: "NetNewsWire · Windows".into(),
             app_id: "io.github.0xruth1ezz.rssreader".into(),
             size: (1260, 820),
