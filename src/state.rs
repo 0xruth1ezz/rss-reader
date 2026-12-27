@@ -12,6 +12,9 @@ pub struct State {
     owner: Owner,
     db: Signal<Rc<Library>>,
     pub feeds: Signal<Vec<Feed>>,
+    pub catalog: Signal<feedly::sources::Catalog>,
+    pub hits: Signal<Option<Vec<feedly::sources::Hit>>>,
+    pub destination: Signal<(u64, String)>,
     pub rows: Signal<Vec<Article>>,
     pub selection: Signal<Option<Article>>,
     pub filter: Signal<Filter>,
@@ -51,6 +54,9 @@ impl State {
             owner: Owner::current(),
             db: signal_with(Rc::new(db), SignalEquals::Never),
             feeds: signal_with(vec![], SignalEquals::Never),
+            catalog: signal(Default::default()),
+            hits: signal(None),
+            destination: signal((0, String::new())),
             rows: signal_with(vec![], SignalEquals::Never),
             selection: signal_with(None, SignalEquals::Never),
             filter: signal(Filter::All),
@@ -109,6 +115,10 @@ impl State {
         });
     }
     pub fn reload(self) {
+        match self.db().catalog() {
+            Ok(catalog) => self.catalog.set(catalog),
+            Err(e) => self.status.set(e.to_string()),
+        }
         match self.db().feeds() {
             Ok(feeds) => self.feeds.set(feeds),
             Err(e) => self.status.set(e.to_string()),
@@ -402,6 +412,27 @@ impl State {
                     self.web_generation.set(id);
                 }
             }
+            "results" => {
+                if let Ok((ticket, hits)) =
+                    serde_json::from_value::<(u64, Vec<feedly::sources::Hit>)>(event.data.clone())
+                    && self.write.with_untracked(|job| {
+                        job.as_ref().is_some_and(|job| {
+                            job.ticket == ticket
+                                && matches!(
+                                    job.change,
+                                    feedly::web::Change::Manage {
+                                        action: feedly::sources::Operation::Search { .. }
+                                    }
+                                )
+                        })
+                    })
+                    && hits.len() <= 40
+                    && hits.iter().all(feedly::sources::Hit::valid)
+                {
+                    self.hits.set(Some(hits));
+                    self.written(ticket, 1);
+                }
+            }
             "written" => {
                 if let Ok((ticket, code)) = serde_json::from_value::<(u64, u8)>(event.data.clone())
                 {
@@ -438,10 +469,13 @@ impl State {
                 }
                 self.restoring.set(false);
                 let new_page = !self.verified.get_untracked();
-                if let Err(error) =
-                    self.db()
-                        .sync_reader(&profile, &batch.user, &batch.feeds, &batch.entries)
-                {
+                if let Err(error) = self.db().sync_reader(
+                    &profile,
+                    batch.catalog.as_ref(),
+                    &batch.user,
+                    &batch.feeds,
+                    &batch.entries,
+                ) {
                     self.web_ready.set(false);
                     if let Err(e) = self.disconnect() {
                         self.web_message(&format!("无法断开 Feedly。{e}"));
@@ -452,6 +486,20 @@ impl State {
                 }
                 self.verified.set(true);
                 self.reload();
+                // If Feedly removed the selected feed or folder, don't leave its
+                // article open under a title that no longer exists.
+                if let Some(catalog) = &batch.catalog {
+                    let removed = match self.filter.get_untracked() {
+                        Filter::Feed(key) if key.starts_with("feed/") => {
+                            !catalog.details.contains_key(&key)
+                        }
+                        Filter::Collection(id) => !catalog.groups.iter().any(|g| g.id == id),
+                        _ => false,
+                    };
+                    if removed {
+                        self.choose(Filter::Account(true));
+                    }
+                }
                 let first = !self.web_ready.get_untracked();
                 let just_signed_in = first && self.login.get_untracked();
                 if first {
@@ -511,6 +559,7 @@ impl State {
     pub fn disconnect(self) -> Result<()> {
         if let Some(_profile) = self.web_profile.get_untracked() {
             self.db().forget_profile()?;
+            self.hits.set(None);
             self.invalidate_page();
             self.write_error.set(String::new());
             if self.remote_add.get_untracked() {

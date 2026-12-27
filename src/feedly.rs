@@ -16,6 +16,7 @@ pub(crate) mod tests;
 
 mod oauth;
 mod session;
+pub mod sources;
 pub mod web;
 use session::Response;
 pub use session::Session;

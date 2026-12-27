@@ -17,14 +17,21 @@ function fixture() {
   const calls = [];
   const articles = new Map(mark().ids.map((id) => [id, { id, unread: true }]));
   const folders = [];
+  const prefs = {};
   const net = {
     async GET(path) {
       if (path === base + "profile") return JSON.stringify({ id: "demo" });
-      if (path === base + "collections") return JSON.stringify(folders);
+      if (path === base + "preferences") return JSON.stringify(prefs);
+      if (path === base + "collections" || path === base + "collections?withStats=true")
+        return JSON.stringify(folders);
       throw Error("unexpected GET");
     },
     async POST(path, body) {
       if (path === base + "entries/.mget") return JSON.stringify(body.map((id) => articles.get(id)));
+      if (path === base + "preferences") {
+        Object.assign(prefs, body);
+        return "{}";
+      }
       assert.equal(path, base + "markers");
       assert.equal(body.type, "entries");
       calls.push(body.action);
@@ -44,11 +51,34 @@ function fixture() {
     },
   };
   const personalcollections = {
-    async askSave({ label }) {
+    async askSave({ label, id }) {
+      if (id) {
+        const f = folders.find((f) => f.id === id);
+        f.label = label;
+        return f;
+      }
       calls.push("create");
-      const f = { id: "user/demo/category/test", label, feeds: [] };
+      const f = { id: "user/demo/category/test" + folders.length, label, feeds: [] };
       folders.push(f);
       return f;
+    },
+    async askRenameFeed(id, feed) {
+      folders.find((f) => f.id === id).feeds.find((f) => f.id === feed.id).title = feed.title;
+    },
+    async askDeleteCollection(id) {
+      folders.splice(
+        folders.findIndex((f) => f.id === id),
+        1,
+      );
+    },
+    async askAddFeeds(id, items) {
+      calls.push("copy");
+      folders.find((f) => f.id === id).feeds.push(...items);
+    },
+    async askRemoveFeeds(id, keys) {
+      calls.push("remove");
+      const group = folders.find((f) => f.id === id);
+      group.feeds = group.feeds.filter((f) => !keys.includes(f.id));
     },
     async askAddFeed(id, feed) {
       assert.equal(id, folders[0].id);
@@ -62,8 +92,22 @@ function fixture() {
     },
   };
   const location = { origin: "https://feedly.com", pathname: "/i/my/me" };
+  const feeds = {
+    askSearchFeeds: async (query) => [
+      { id: key, title: query, website: "javascript:alert(0)", private: "omit" },
+      { id: "invalid", title: "other" },
+    ],
+  };
+  const reader = {
+    askMarkStreamAsRead: async (id, options) => {
+      calls.push([id, options.asOf]);
+    },
+  };
   const window = {
-    streets: { getUserId: () => "demo", service: (name) => ({ net, personalcollections })[name] },
+    streets: {
+      getUserId: () => "demo",
+      service: (name) => ({ net, personalcollections, feeds, reader })[name],
+    },
   };
   window.top = window;
   let ticket = 0;
@@ -72,6 +116,7 @@ function fixture() {
     const result = runInNewContext("(" + source + ")(" + JSON.stringify(job) + ")", {
       window,
       location,
+      URL,
       setTimeout: (fn) => queueMicrotask(fn),
     });
     if (result) return result;
@@ -80,7 +125,18 @@ function fixture() {
     assert.equal(slot.ticket, job.ticket);
     return slot.result;
   }
-  return { run, window, location, net, calls, folders, articles };
+  return {
+    run,
+    window,
+    location,
+    net,
+    calls,
+    folders,
+    articles,
+    personalcollections,
+    prefs,
+    manage: (op, params = {}) => run({ kind: "manage", action: { op, ...params } }),
+  };
 }
 test("read, unread, Read Later and unsave are read back for the entire batch", async () => {
   const { run, calls } = fixture();
@@ -147,4 +203,143 @@ test("a delayed read-back retries only verification", async () => {
   assert.equal(await run(mark(false, true)), 1);
   assert.equal(lookups, 2);
   assert.deepEqual(calls, ["markAsRead"]);
+});
+
+const origin = "user/demo/category/news",
+  target = "user/demo/category/tech",
+  other = "feed/https://example.test/2";
+function sources() {
+  const f = fixture();
+  f.folders.push(
+    {
+      id: origin,
+      label: "News",
+      feeds: [
+        { id: key, title: "Journal" },
+        { id: other, title: "Two" },
+      ],
+    },
+    { id: target, label: "Tech", feeds: [] },
+  );
+  return f;
+}
+test("discover returns only source fields even for unusual search text", async () => {
+  const f = sources();
+  const query = 'a")}; x //';
+  assert.equal(await f.manage("search", { query }), 1);
+  const result = f.window[Symbol.for("NetNewsWire.currentWrite")];
+  assert.deepEqual(JSON.parse(JSON.stringify(result.hits)), [{ key, title: query, website: "" }]);
+});
+test("bulk copy, rename across folders, remove one membership, unfollow everywhere", async () => {
+  const { manage, folders } = sources();
+  assert.equal(await manage("assign", { keys: [key, other], to: [target], from: null }), 1);
+  assert.equal(folders[1].feeds.length, 2);
+  assert.equal(await manage("rename", { key, title: "Changed" }), 1);
+  assert.ok(folders.every((f) => f.feeds[0].title === "Changed"));
+  assert.equal(await manage("assign", { keys: [key], to: [], from: origin }), 1);
+  assert.equal(folders[0].feeds[0].id, other);
+  assert.equal(folders[1].feeds.length, 2);
+  assert.equal(await manage("unfollow", { keys: [key, other] }), 1);
+  assert.ok(folders.every((f) => f.feeds.length === 0));
+});
+test("bulk move waits for the destination to contain every source", async () => {
+  const { manage, folders, personalcollections, calls } = sources();
+  const add = personalcollections.askAddFeeds;
+  personalcollections.askAddFeeds = async () => {};
+  const payload = { keys: [key, other], from: origin, to: [target] };
+  assert.equal(await manage("assign", payload), 7);
+  assert.equal(folders[0].feeds.length, 2);
+  personalcollections.askAddFeeds = add;
+  assert.equal(await manage("assign", payload), 1);
+  assert.deepEqual(calls, ["copy", "remove"]);
+  assert.equal(folders[0].feeds.length, 0);
+});
+test("stale, wrong account and foreign targets are rejected before removing originals", async () => {
+  const { manage, folders, personalcollections, window, calls } = sources();
+  assert.equal(await manage("assign", { keys: [key], from: origin, to: ["user/other/category/tech"] }), 5);
+  assert.equal(await manage("renameFolder", { id: origin, label: "Tech" }), 8);
+  personalcollections.askAddFeeds = async () => {
+    window.streets.getUserId = () => "other";
+  };
+  assert.equal(await manage("assign", { keys: [key], from: origin, to: [target] }), 3);
+  assert.equal(calls.length, 0);
+  assert.equal(folders[0].feeds.length, 2);
+});
+test("folders, import with existing sources and idempotent repeated imports", async () => {
+  const { manage, folders } = sources();
+  assert.equal(await manage("create", { label: "New" }), 1);
+  const id = folders.at(-1).id;
+  assert.equal(await manage("renameFolder", { id, label: "Edited" }), 1);
+  assert.equal(await manage("deleteFolder", { id }), 1);
+  const groups = [
+    { label: "News", feeds: [{ id: key, title: "Ignored" }] },
+    { label: "Imported", feeds: [{ id: key, title: "Journal" }] },
+  ];
+  for (let i = 0; i < 2; i++) assert.equal(await manage("import", { groups }), 1);
+  assert.equal(folders[0].feeds.length, 2);
+  assert.equal(folders[0].feeds[0].title, "Journal");
+  assert.equal(folders[2].feeds.length, 1);
+});
+test("preferences preserve unrelated favorites and stream read uses a server cutoff", async () => {
+  const { manage, prefs, calls } = sources();
+  prefs.favoritesOrderingId = JSON.stringify(["user/demo/tag/special", origin]);
+  assert.equal(await manage("favorite", { id: key, enabled: true }), 1);
+  assert.equal(await manage("reorder", { id: key, down: true, favorites: true }), 1);
+  assert.deepEqual(JSON.parse(prefs.favoritesOrderingId), [origin, "user/demo/tag/special", key]);
+  assert.equal(await manage("favorite", { id: key, enabled: false }), 1);
+  assert.deepEqual(JSON.parse(prefs.favoritesOrderingId), [origin, "user/demo/tag/special"]);
+  assert.equal(await manage("reorder", { id: origin, down: true, favorites: false }), 1);
+  assert.deepEqual(JSON.parse(prefs.categoriesOrderingId), [target, origin]);
+  assert.equal(await manage("alphabetize"), 1);
+  assert.equal(prefs.categoriesOrderingId, "[]");
+  assert.equal(await manage("readStream", { id: origin, days: 7, as_of: Date.now() - 604800000 }), 1);
+  assert.ok(Math.abs(Date.now() - calls[0][1] - 604800000) < 3000);
+});
+
+test("empty folder preference is acknowledged by the server", async () => {
+  const { manage, prefs, net } = sources();
+  assert.equal(await manage("showEmpty", { enabled: true }), 1);
+  assert.equal(prefs.emptyCategories, "show");
+  net.POST = async () => ({});
+  assert.equal(await manage("showEmpty", { enabled: false }), 6);
+});
+
+test("refresh only accepts an active feed or folder and encodes the ID", async () => {
+  const { manage, net } = sources();
+  const get = net.GET;
+  let counter = 0;
+  net.GET = async (path) => {
+    if (path.startsWith(base + "streams/contents?")) {
+      counter++;
+      assert.equal(
+        path,
+        base + "streams/contents?streamId=" + encodeURIComponent(key) + "&count=100&unreadOnly=false",
+      );
+      return JSON.stringify({ id: key, items: [] });
+    }
+    return get(path);
+  };
+  assert.equal(await manage("loadStream", { id: "feed/unknown" }), 5);
+  assert.equal(await manage("loadStream", { id: key }), 1);
+  assert.equal(counter, 1);
+  assert.equal(await manage("readStream", { id: key, days: 1, as_of: Date.now() }), 6);
+});
+
+test("exact folder selection requires at least one confirmed destination before removal", async () => {
+  const { manage, folders, personalcollections } = sources();
+  const keys = [other, key],
+    third = "user/demo/category/books";
+  folders.push({ id: third, label: "Books", feeds: [] });
+  assert.equal(await manage("organize", { keys, to: [] }), 7);
+  const add = personalcollections.askAddFeeds;
+  personalcollections.askAddFeeds = async (id, items) => (id === target ? add(id, items) : undefined);
+  assert.equal(await manage("organize", { keys, to: [target, third] }), 7);
+  assert.equal(folders[0].feeds.length, 2);
+  personalcollections.askAddFeeds = add;
+  assert.equal(await manage("organize", { keys, to: [target, third] }), 1);
+  assert.deepEqual(
+    folders.map((f) => f.feeds.length),
+    [0, 2, 2],
+  );
+  assert.equal(await manage("refreshCatalog"), 1);
 });

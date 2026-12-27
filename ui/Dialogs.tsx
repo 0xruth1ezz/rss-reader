@@ -170,6 +170,7 @@ type WebEvents = {
   batch: unknown;
   unavailable: number;
   written: [number, number];
+  results: [number, unknown[]];
 };
 const Web = nativeComponent<{ profile: string }, WebEvents>("reader/FeedlyWeb", {
   props: ["profile"],
@@ -183,6 +184,7 @@ const Web = nativeComponent<{ profile: string }, WebEvents>("reader/FeedlyWeb", 
     "batch",
     "unavailable",
     "written",
+    "results",
   ],
 });
 
@@ -198,12 +200,22 @@ export function WebDialog() {
       web.command("all", user);
     }
   });
+  let lastPage = state().destination[0];
+  effect(() => {
+    const [step, route] = state().destination;
+    if (step !== lastPage) {
+      lastPage = step;
+      web.command("sourcePage", route);
+    }
+  });
   const ticket = computed(() => state().write?.ticket);
   effect(() => {
     if (!ticket()) return;
     const job = untracked(state).write;
+    if (!job) return;
+    const receipt = [job.generation, job.ticket];
     web.command("write", job);
-    const timer = setInterval(() => web.command("poll", job), 450);
+    const timer = setInterval(() => web.command("poll", receipt), 450);
     cleanup(() => clearInterval(timer));
   });
   const notify = (key: keyof WebEvents) => (data: unknown) => send("webEvent", [key, data]);
@@ -246,9 +258,12 @@ export function WebDialog() {
           onBatch={notify("batch")}
           onUnavailable={notify("unavailable")}
           onWritten={notify("written")}
+          onResults={notify("results")}
         />
         <Text style={{ fontSize: 14, color: tone().accent, numberOfLines: 2 }}>{state().notice}</Text>
-        <Text style={{ fontSize: 13, color: tone().muted }}>登录后将同步已读、星标与订阅。</Text>
+        <If when={!state().webReady}>
+          <Text style={{ fontSize: 13, color: tone().muted }}>登录后将同步已读、星标与订阅。</Text>
+        </If>
       </View>
     </View>
   );

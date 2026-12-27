@@ -1,7 +1,8 @@
-import { cleanup, keymap, mount, signal, Text, untracked, View } from "nsh";
+import { cleanup, effect, keymap, mount, signal, Text, untracked, View } from "nsh";
 import { Application, currentWindow, Tray, Window } from "nsh/desktop";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
-import { send, state } from "./store";
+import { Sources } from "./Sources";
+import { send, state, type Management } from "./store";
 import { Sidebar } from "./Sidebar";
 import { Stories, Reading } from "./Reading";
 import { AddBar, WebDialog, ApiDialog } from "./Dialogs";
@@ -36,9 +37,13 @@ function Workspace() {
   // Persist the two independent dimensions. The page absorbs window resizing.
   const widths = signal(initial.widths);
   const measured = [...initial.widths, 0];
+  const manage = signal<Management | null>(null);
+  effect(() => {
+    if (!state().webReady) manage.set(null);
+  });
   const settings = signal<number[] | null>(null);
   const configure = () => {
-    if (!state().login && !settings()) settings.set(measured.slice());
+    if (!state().login && !settings() && !manage()) settings.set(measured.slice());
   };
   function resize(sizes: number[]) {
     const pair: [number, number] = [
@@ -50,10 +55,10 @@ function Workspace() {
   }
   keymap.bind("ctrl+shift+l", configure);
   keymap.bind("ctrl+n", () => {
-    if (!settings() && !state().login) send("begin", false);
+    if (!manage() && !settings() && !state().login) send("begin", false);
   });
   keymap.bind("ctrl+r", () => {
-    if (!settings() && !state().login && !state().busy) send("refresh");
+    if (!manage() && !settings() && !state().login && !state().busy) send("refresh");
   });
   const message = () =>
     state().writeError ||
@@ -82,7 +87,7 @@ function Workspace() {
                 measured[0] = Math.round(bounds.size.width);
               }}
             >
-              <Sidebar />
+              <Sidebar manage={(target) => manage.set(target)} />
             </View>
           </ResizablePanel>
           <ResizablePanel size={widths()[1]} minSize={minimum[1]} maxSize={maximum[1]}>
@@ -92,7 +97,7 @@ function Workspace() {
                 measured[1] = Math.round(bounds.size.width);
               }}
             >
-              <Stories />
+              <Stories manage={(target) => manage.set(target)} blocked={!!manage() || !!settings()} />
             </View>
           </ResizablePanel>
           <ResizablePanel minSize={minimum[2]}>
@@ -128,6 +133,9 @@ function Workspace() {
         <Tool label="设置栏宽" compact press={configure} />
         <Tool label="恢复栏宽" compact press={() => resize([228, 338])} />
       </View>
+      <If when={!!manage() && state().webReady && !state().login}>
+        <Sources initial={manage()!} close={() => manage.set(null)} />
+      </If>
       <If when={!!settings()}>
         <WidthEditor current={settings()!} apply={resize} close={() => settings.set(null)} />
       </If>

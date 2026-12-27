@@ -1,5 +1,5 @@
 import { computed, Image, Scroll, signal, Text, View } from "nsh";
-import { feeds, logo, send, state, type Filter } from "./store";
+import { feeds, logo, send, state, type Filter, type Management } from "./store";
 import { bar, focus, font, lift, line, tone } from "./theme";
 import { Glyph, SourceMark, Tool } from "./Controls";
 
@@ -63,9 +63,28 @@ function Nav(p: {
   );
 }
 
-function Account(p: { remote: boolean }) {
+function Account(p: { remote: boolean; manage: (target: Management) => void }) {
   const options = signal(false);
   const groups = computed(() => {
+    if (p.remote && state().catalog.groups.length) {
+      const byKey = new Map(
+        feeds()
+          .filter((f) => f.remote)
+          .map((f) => [f.key, f]),
+      );
+      return state().catalog.groups.map((g) => {
+        const items = g.keys
+          .flatMap((k) => (byKey.get(k) ? [byKey.get(k)!] : []))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        return {
+          name: g.name,
+          id: g.id,
+          items,
+          collapsed: g.collapsed,
+          unread: items.reduce((n, s) => n + s.unread, 0),
+        };
+      });
+    }
     const byFolder = new Map<string, ReturnType<typeof feeds>>();
     for (const feed of feeds()) {
       if (feed.remote !== p.remote) continue;
@@ -74,10 +93,22 @@ function Account(p: { remote: boolean }) {
     }
     return Array.from(byFolder, ([name, items]) => ({
       name,
+      id: "",
       items,
       collapsed: !!name && items[0].collapsed,
       unread: items.reduce((n, s) => n + s.unread, 0),
     }));
+  });
+  const pinned = computed(() => {
+    const items: { title: string; filter: Filter; count: number }[] = [];
+    if (p.remote)
+      for (const id of state().catalog.favorites) {
+        const feed = feeds().find((f) => f.remote && f.key === id);
+        const folder = groups().find((g) => g.id === id);
+        if (feed) items.push({ title: feed.name, filter: { Feed: id }, count: feed.unread });
+        else if (folder) items.push({ title: folder.name, filter: { Collection: id }, count: folder.unread });
+      }
+    return items;
   });
   return (
     <View style={{ marginTop: 18 }}>
@@ -118,6 +149,23 @@ function Account(p: { remote: boolean }) {
             </View>
           </If>
           <If when={options()}>
+            <If when={state().webReady}>
+              <Tool
+                label="管理订阅源"
+                selected
+                press={() => {
+                  options.set(false);
+                  p.manage({});
+                }}
+              />
+              <Tool
+                label="发现订阅源"
+                press={() => {
+                  options.set(false);
+                  p.manage({ page: "discover" });
+                }}
+              />
+            </If>
             <If when={state().webReady || state().connected}>
               <Tool
                 label="添加 Feedly 订阅"
@@ -155,7 +203,17 @@ function Account(p: { remote: boolean }) {
           </If>
         </View>
       </If>
-      <Each of={groups()}>
+      <If when={!!pinned().length}>
+        <View style={{ ...line, gap: 7, paddingLeft: 10, height: 28 }}>
+          <Glyph code="\uE734" size={13} />
+          <Text style={{ color: tone().muted, fontSize: 12 }}>收藏</Text>
+        </View>
+        <Each of={pinned()}>
+          {(item) => <Nav filter={item().filter} title={item().title} count={item().count} icon="\uE8B7" />}
+        </Each>
+        <View style={{ height: 1, marginVertical: 6, backgroundColor: tone().rule }} />
+      </If>
+      <Each of={groups().filter((g) => !g.id || state().catalog.show_empty || g.items.length > 0)}>
         {(group) => (
           <View>
             <If when={!!group().name}>
@@ -164,7 +222,7 @@ function Account(p: { remote: boolean }) {
                   role="button"
                   accessibilityLabel={(group().collapsed ? "展开" : "收起") + group().name}
                   accessibilityState={{ expanded: !group().collapsed }}
-                  onPress={() => send("toggleFolder", [p.remote, group().name])}
+                  onPress={() => send("toggleFolder", [p.remote, group().id || group().name])}
                   style={{
                     width: 26,
                     height: 32,
@@ -181,7 +239,7 @@ function Account(p: { remote: boolean }) {
                 <View style={{ flex: 1 }}>
                   <Nav
                     title={group().name}
-                    filter={{ Folder: [p.remote, group().name] }}
+                    filter={group().id ? { Collection: group().id } : { Folder: [p.remote, group().name] }}
                     icon={"\uE8B7"}
                     count={group().unread}
                   />
@@ -207,7 +265,7 @@ function Account(p: { remote: boolean }) {
   );
 }
 
-export function Sidebar() {
+export function Sidebar(p: { manage: (target: Management) => void }) {
   const unread = computed(() => feeds().reduce((n, f) => n + f.unread, 0));
   return (
     <View testID="sidebar" style={{ flex: 1, backgroundColor: tone().rail }}>
@@ -239,8 +297,8 @@ export function Sidebar() {
         <Nav filter="Today" title="今天" icon={"\uE787"} />
         <Nav filter="Unread" title="未读" icon={"\uE8C3"} count={unread()} />
         <Nav filter="Starred" title="星标" icon={"\uE734"} />
-        <Account remote={false} />
-        <Account remote={true} />
+        <Account remote={false} manage={p.manage} />
+        <Account remote={true} manage={p.manage} />
       </Scroll>
       <View
         style={{

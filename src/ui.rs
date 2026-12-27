@@ -124,6 +124,7 @@ impl Default for Store {
                         "filter":a.filter.get(),"scope":a.scope.get(),"query":a.query.get(),"busy":a.busy.get(),
                         "status":a.status.get(),"adding":a.adding.get(),"editing":a.editing.get(),
                         "write":a.write.get(),"writeError":a.write_error.get(),
+                        "destination":a.destination.get(),"catalog":a.catalog.get(),"hits":a.hits.get(),
                         "legacy":a.db().legacy_marks().unwrap_or_default(),
                         "pending":a.db().has_pending().unwrap_or_default(),
                         "draft":a.draft.get(),"folder":a.folder.get(),"remote":a.remote_add.get(),
@@ -199,10 +200,15 @@ fn dispatch(a: State, name: &str, value: Value) -> anyhow::Result<()> {
         "refresh" => a.refresh(),
         "filter" => a.choose(serde_json::from_value::<Filter>(value)?),
         "scope" => a.set_scope(serde_json::from_value(value)?),
+        "collapseGroups" => {
+            a.db().collapse_groups(serde_json::from_value(value)?)?;
+            a.catalog.set(a.db().catalog()?);
+        }
         "toggleFolder" => {
             let (remote, folder): (bool, String) = serde_json::from_value(value)?;
             a.db().toggle_folder(remote, &folder)?;
             a.feeds.set(a.db().feeds()?);
+            a.catalog.set(a.db().catalog()?);
         }
         "query" => {
             a.query.set(string());
@@ -274,12 +280,18 @@ fn dispatch(a: State, name: &str, value: Value) -> anyhow::Result<()> {
             }
         }
         "opml" => a.opml(value == true),
+        "manage" => a.manage(serde_json::from_value(value)?)?,
+        "webPage" => a.open_source_page(&string())?,
+        "feedlyOpml" => a.feedly_opml(value == true),
         "importMarks" => a.import_marks()?,
         "forget" => a.remove(None),
         "web" => a.open_web()?,
         "hide" => {
             if a.web_ready.get_untracked() {
-                a.login.set(false)
+                a.login.set(false);
+                if a.destination.get_untracked().0 > 0 {
+                    a.refresh_web();
+                }
             }
         }
         "disconnect" => a.disconnect()?,

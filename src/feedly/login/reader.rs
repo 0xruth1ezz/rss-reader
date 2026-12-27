@@ -69,10 +69,13 @@ fn read_body(stream: &IStream) -> Result<Vec<u8>> {
 impl Control {
     // ExecuteScript returns synchronously for a Promise. Poll the fixed status
     // slot instead of exposing a page-to-host JavaScript message channel.
-    pub(super) fn write_reader(self: &Rc<Self>, job: &web::Write, poll: bool) -> Result<()> {
+    pub(super) fn write_reader(
+        self: &Rc<Self>,
+        generation: u64,
+        ticket: u64,
+        job: Option<&web::Write>,
+    ) -> Result<()> {
         let controller = self.controller.borrow().clone().ok_or(E_FAIL)?;
-        let generation = job.generation;
-        let ticket = job.ticket;
         let weak = Rc::downgrade(self);
         // SAFETY: invoked on the UI STA. Recheck navigation on completion.
         unsafe {
@@ -85,12 +88,12 @@ impl Control {
             {
                 return Err(E_FAIL.into());
             }
-            let script = if poll {
-                format!(
-                    r#"(() => {{ const s = window[Symbol.for("NetNewsWire.currentWrite")]; return s?.ticket === {ticket} && Number.isInteger(s.result) ? s.result : 6; }})()"#
-                )
-            } else {
+            let script = if let Some(job) = job {
                 job.script().map_err(|_| E_FAIL)?
+            } else {
+                format!(
+                    r#"(() => {{ const s = window[Symbol.for("NetNewsWire.currentWrite")]; if(s?.ticket !== {ticket} || !Number.isInteger(s.result)) return 6; return s.result === 1 && Array.isArray(s.hits) ? s.hits.slice(0,40) : s.result; }})()"#
+                )
             };
             browser.ExecuteScript(
                 &HSTRING::from(script),
@@ -100,6 +103,17 @@ impl Control {
                             .as_ref()
                             .is_some_and(|r| r.generation.get() == generation)
                     {
+                        if status.is_ok()
+                            && value.starts_with('[')
+                            && value.len() <= 262144
+                            && let Ok(hits) =
+                                serde_json::from_str::<Vec<crate::feedly::sources::Hit>>(&value)
+                            && hits.len() <= 40
+                            && hits.iter().all(|h| h.valid())
+                        {
+                            c.cx.emit("results", serde_json::json!([ticket, hits]));
+                            return Ok(());
+                        }
                         let code = if status.is_ok() {
                             value.parse::<u8>().unwrap_or(6)
                         } else {

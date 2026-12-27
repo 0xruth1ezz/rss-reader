@@ -1,6 +1,6 @@
 import { computed, effect, keymap, List, type ListRef, Scroll, type ScrollRef, signal, Text, View } from "nsh";
 import { TextView } from "nsh/base";
-import { article, feeds, rows, send, state, type ReadScope, type Summary } from "./store";
+import { article, feeds, rows, send, state, type Management, type ReadScope, type Summary } from "./store";
 import { bar, focus, font, lift, line, tone } from "./theme";
 import { Field, SourceMark, Tool } from "./Controls";
 
@@ -13,6 +13,7 @@ function heading() {
   if (typeof f === "string") return { All: "全部文章", Today: "今天", Unread: "未读", Starred: "星标" }[f];
   if ("Account" in f) return f.Account ? "Feedly" : "本地订阅";
   if ("Folder" in f) return f.Folder[1];
+  if ("Collection" in f) return state().catalog.groups.find((g) => g.id === f.Collection)?.name ?? "Feedly";
   return currentFeed()?.name ?? "文章";
 }
 function Story(p: { item: Summary }) {
@@ -134,12 +135,16 @@ function ScopePicker() {
   );
 }
 
-export function Stories() {
+export function Stories(p: { manage: (target: Management) => void; blocked: boolean }) {
+  const folder = computed(() => {
+    const f = state().filter;
+    return typeof f === "object" && "Collection" in f ? f.Collection : "";
+  });
   let list!: ListRef;
   const feed = computed(currentFeed);
   const unread = computed(() => rows().some((r) => !r.read));
   const go = (step: number) => {
-    if (state().login) return;
+    if (state().login || p.blocked) return;
     const current = article();
     const i = rows().findIndex((row) => row.id === current?.id);
     let index = i < 0 ? 0 : Math.max(0, i + step);
@@ -201,7 +206,33 @@ export function Stories() {
             <Tool compact label="取消订阅" press={() => send("remove", feed()!.key)} disabled={state().busy} />
           </View>
         </If>
-        <If when={feed()?.remote && (state().connected || state().webReady)}>
+        <If when={state().webReady && (!!folder() || feed()?.remote || heading() === "Feedly")}>
+          <View style={{ ...line, gap: 6 }}>
+            <Tool
+              label={folder() ? "管理文件夹" : "管理订阅源"}
+              grow
+              outline
+              compact
+              press={() => p.manage(folder() ? { page: "folders", folder: folder() } : { key: feed()?.key })}
+            />
+            <If when={!!folder() || !!feed()?.remote}>
+              <Tool
+                label="更新文章"
+                compact
+                disabled={state().busy || !!state().write}
+                press={() => send("manage", { op: "loadStream", id: folder() || feed()?.key || "" })}
+              />
+            </If>
+          </View>
+        </If>
+        <If
+          when={
+            feed()?.remote &&
+            (state().connected ||
+              (state().webReady &&
+                state().catalog.groups.filter((g) => g.keys.includes(feed()?.key ?? "")).length <= 1))
+          }
+        >
           <Tool
             label="从 Feedly 文件夹移除"
             press={() => send("remove", feed()!.key)}

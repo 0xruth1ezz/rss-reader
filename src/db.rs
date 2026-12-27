@@ -39,6 +39,7 @@ pub enum Filter {
     Starred,
     Account(bool),
     Folder(bool, String),
+    Collection(String),
     Feed(String),
 }
 #[derive(Copy, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -77,6 +78,16 @@ impl Library {
         CREATE TABLE IF NOT EXISTS web_session (
             account_id TEXT PRIMARY KEY REFERENCES web_reader(account_id) ON DELETE CASCADE,
             profile TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS web_catalog(
+            account_id TEXT PRIMARY KEY REFERENCES web_reader(account_id) ON DELETE CASCADE,
+            data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS web_members(
+            folder_id TEXT NOT NULL, source TEXT NOT NULL REFERENCES feeds(key) ON DELETE CASCADE,
+            PRIMARY KEY(folder_id,source));
+        CREATE INDEX IF NOT EXISTS by_source ON web_members(source);
+        CREATE VIEW IF NOT EXISTS active_feeds AS
+            SELECT * FROM feeds f WHERE NOT remote OR NOT EXISTS(SELECT 1 FROM web_catalog)
+              OR EXISTS(SELECT 1 FROM web_members m WHERE m.source=f.key);
         CREATE TABLE IF NOT EXISTS web_marks (
             id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE, read INTEGER, star INTEGER);
         CREATE VIEW IF NOT EXISTS displayed AS
@@ -124,12 +135,42 @@ impl Library {
         tx.commit()?;
         Ok(())
     }
+    pub fn collapse_groups(&self, collapsed: bool) -> Result<()> {
+        let groups = self.catalog()?.groups;
+        let tx = self.0.unchecked_transaction()?;
+        for group in groups {
+            if collapsed {
+                tx.execute(
+                    "INSERT OR IGNORE INTO collapsed_folders VALUES (1,?)",
+                    [&group.id],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM collapsed_folders WHERE remote=1 AND folder=?",
+                    [&group.id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    // Only after the page acknowledges the server's stream operation.
+    // Leave later offline edits alone, even if they raced the receipt.
+    pub fn confirm_stream_read(&self, id: &str, as_of: i64) -> Result<()> {
+        ensure!(as_of > 0, "无效的已读时间");
+        self.0.execute(
+            "UPDATE articles SET read=1 WHERE NOT dirty_read AND date<=?1
+            AND feed IN (SELECT source FROM web_members WHERE folder_id=?2 OR source=?2)",
+            params![as_of / 1000, id],
+        )?;
+        Ok(())
+    }
     pub fn feeds(&self) -> Result<Vec<Feed>> {
         let mut s = self.0.prepare(
             "SELECT key,name,folder,remote,error,etag,modified,
             (SELECT count(*) FROM displayed WHERE feed=key AND read=0),
             EXISTS(SELECT 1 FROM collapsed_folders c WHERE c.remote=feeds.remote AND c.folder=feeds.folder)
-            FROM feeds ORDER BY remote,folder COLLATE NOCASE,name COLLATE NOCASE",
+            FROM active_feeds AS feeds ORDER BY remote,folder COLLATE NOCASE,name COLLATE NOCASE",
         )?;
         Ok(s.query_map([], |r| {
             Ok(Feed {
@@ -220,6 +261,10 @@ impl Library {
                 },
                 name.as_str(),
             ),
+            Filter::Collection(id) => (
+                "remote AND feed IN (SELECT source FROM web_members WHERE folder_id=?1)",
+                id.as_str(),
+            ),
             Filter::Feed(k) => ("feed=?1", k.as_str()),
         };
         let midnight = Local::now()
@@ -231,7 +276,7 @@ impl Library {
             .map(|t| t.timestamp())
             .unwrap_or(0);
         let mut s=self.0.prepare(&format!("SELECT id,name,title,date,read,star,substr(body,1,120)
-            FROM displayed JOIN feeds ON key=feed WHERE ({clause}) AND
+            FROM displayed JOIN active_feeds ON key=feed WHERE ({clause}) AND
             (?3='' OR instr(lower(title),lower(?3)) OR instr(lower(body),lower(?3)) OR instr(lower(name),lower(?3)))
             ORDER BY date DESC,id DESC"))?;
         Ok(s.query_map(params![feed, midnight, q.trim()], |r| {
@@ -372,9 +417,31 @@ impl Library {
         Ok(())
     }
 
+    pub fn catalog(&self) -> Result<crate::feedly::sources::Catalog> {
+        let data: Option<String> = self
+            .0
+            .query_row("SELECT data FROM web_catalog LIMIT 1", [], |r| r.get(0))
+            .optional()?;
+        let mut catalog: crate::feedly::sources::Catalog = match data {
+            Some(text) => serde_json::from_str(&text)?,
+            None => return Ok(Default::default()),
+        };
+        let mut stmt = self
+            .0
+            .prepare("SELECT folder FROM collapsed_folders WHERE remote=1")?;
+        let closed = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<std::collections::HashSet<String>, _>>()?;
+        for group in &mut catalog.groups {
+            group.collapsed = closed.contains(&group.id)
+        }
+        Ok(catalog)
+    }
+
     pub fn sync_reader(
         &self,
         profile: &str,
+        catalog: Option<&crate::feedly::sources::Catalog>,
         id: &str,
         feeds: &[Feed],
         articles: &[(String, Article)],
@@ -385,6 +452,27 @@ impl Library {
         );
         let tx = self.0.unchecked_transaction()?;
         self.store_remote_in(&tx, id, feeds, articles, true)?;
+        if let Some(catalog) = catalog {
+            tx.execute("DELETE FROM web_members", [])?;
+            let mut insert = tx.prepare("INSERT OR IGNORE INTO web_members VALUES(?,?)")?;
+            for group in &catalog.groups {
+                tx.execute(
+                    "UPDATE OR IGNORE collapsed_folders SET folder=?1 WHERE remote=1 AND folder=?2",
+                    [&group.id, &group.name],
+                )?;
+                ensure!(
+                    group.id.starts_with(&format!("user/{id}/")),
+                    "Feedly 文件夹所属账户不匹配"
+                );
+                for key in &group.keys {
+                    insert.execute([&group.id, key])?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO web_catalog VALUES(?,?)",
+                params![id, serde_json::to_string(catalog)?],
+            )?;
+        }
         tx.execute("INSERT INTO web_session VALUES (?1,?2) ON CONFLICT(account_id) DO UPDATE SET profile=excluded.profile WHERE profile<>excluded.profile", params![id,profile])?;
         tx.commit()?;
         Ok(())
@@ -421,6 +509,7 @@ impl Library {
             tx.execute("INSERT OR IGNORE INTO web_reader VALUES (?)", [id])?;
         } else {
             tx.execute("DELETE FROM web_reader", [])?;
+            tx.execute("DELETE FROM web_members", [])?;
         }
         for f in feeds {
             ensure!(

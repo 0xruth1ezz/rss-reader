@@ -1,5 +1,6 @@
 //! Opt-in web reader. Only the official Feedly page performs networking.
 //! Do not expose a generic fetch or JavaScript bridge to either side.
+use super::sources::{Catalog, Operation, Ordering};
 use super::{Article, Feed, parse_article, parse_collections};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,9 @@ pub enum Change {
         star: bool,
         value: bool,
         ids: Vec<String>,
+    },
+    Manage {
+        action: Operation,
     },
     Subscription {
         add: bool,
@@ -46,6 +50,7 @@ impl Write {
                             && !id.contains(',')
                     })
             }
+            Change::Manage { action } => action.valid(&self.user),
             Change::Subscription { folder, key, .. } => {
                 !folder.trim().is_empty()
                     && folder.len() <= 512
@@ -112,6 +117,7 @@ pub fn reader(url: &str) -> bool {
 #[derive(Debug, PartialEq)]
 pub enum Endpoint {
     Profile,
+    Preferences,
     Collections,
     Stream(String),
 }
@@ -134,6 +140,7 @@ impl Endpoint {
         }
         match u.path() {
             "/v3/profile" => Some(Self::Profile),
+            "/v3/preferences" => Some(Self::Preferences),
             "/v3/collections" => Some(Self::Collections),
             "/v3/streams/contents" => {
                 let mut ids = u.query_pairs().filter(|(k, _)| k == "streamId");
@@ -162,6 +169,8 @@ pub struct Batch {
     pub generation: u64,
     pub user: String,
     pub feeds: Vec<Feed>,
+    #[serde(default)]
+    pub catalog: Option<Catalog>,
     pub entries: Vec<(String, Article)>,
     pub stream_received: bool,
 }
@@ -171,6 +180,9 @@ pub struct Collector {
     generation: u64,
     profile: Option<String>,
     folders: Option<(Option<String>, Vec<Feed>)>,
+    catalog: Option<Catalog>,
+    changed: bool,
+    ordering: Ordering,
     waiting: Vec<(String, Article)>,
     stream_owner: Option<String>,
     stream_received: bool,
@@ -223,6 +235,13 @@ impl Collector {
                 }
                 self.profile = Some(id);
             }
+            Endpoint::Preferences => {
+                self.ordering = Ordering::parse(&serde_json::from_slice(bytes)?);
+                if let Some(catalog) = &mut self.catalog {
+                    catalog.apply_order(&self.ordering);
+                    self.changed = true;
+                }
+            }
             Endpoint::Collections => {
                 let data: Value = serde_json::from_slice(bytes)?;
                 let folders = data.as_array().context("缺少订阅分组")?;
@@ -236,6 +255,10 @@ impl Collector {
                         self.rejected = true;
                     }
                 }
+                let mut catalog = Catalog::parse(folders)?;
+                catalog.apply_order(&self.ordering);
+                self.catalog = Some(catalog);
+                self.changed = true;
                 self.folders = Some((id.map(str::to_owned), parse_collections(&data)?));
             }
             Endpoint::Stream(stream) => {
@@ -292,6 +315,11 @@ impl Collector {
             generation,
             user: user.clone(),
             feeds: feeds.clone(),
+            catalog: if std::mem::take(&mut self.changed) {
+                self.catalog.clone()
+            } else {
+                None
+            },
             stream_received: std::mem::take(&mut self.stream_received),
             entries,
         }))
@@ -540,7 +568,7 @@ mod tests {
             |screen| {
                 screen.commands().iter().any(|(_, cmd)| {
                     matches!(cmd,nsh_core::Command::Native{name,args}
-                if name.as_ref()=="poll" && args["ticket"]==job.ticket)
+                if name.as_ref()=="poll" && args==&json!([job.generation,job.ticket]))
                 })
             },
         )
@@ -763,22 +791,271 @@ mod tests {
         db.sync_web(&b.user, &b.feeds, &b.entries).unwrap();
         assert_eq!(db.web_profile().unwrap(), None);
         let name = new_profile().unwrap();
-        db.sync_reader(&name, &b.user, &b.feeds, &b.entries)
+        db.sync_reader(&name, None, &b.user, &b.feeds, &b.entries)
             .unwrap();
         assert!(
-            db.sync_reader(&new_profile().unwrap(), "another", &b.feeds, &b.entries)
-                .is_err()
+            db.sync_reader(
+                &new_profile().unwrap(),
+                None,
+                "another",
+                &b.feeds,
+                &b.entries
+            )
+            .is_err()
         );
         assert_eq!(db.web_profile().unwrap().as_ref(), Some(&name));
         db.sync(&b.user, &b.feeds, &b.entries).unwrap();
         assert_eq!(db.web_profile().unwrap(), None);
-        db.sync_reader(&name, &b.user, &b.feeds, &b.entries)
+        db.sync_reader(&name, None, &b.user, &b.feeds, &b.entries)
             .unwrap();
         db.forget().unwrap();
         assert_eq!(db.web_profile().unwrap(), None);
         assert!(
-            db.sync_reader("../SignIn", &b.user, &b.feeds, &b.entries)
+            db.sync_reader("../SignIn", None, &b.user, &b.feeds, &b.entries)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn source_manager_dispatches_typed_jobs_and_returns_to_the_same_webview() {
+        let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
+        app.wait_for("登录 Feedly").unwrap();
+        app.press("登录 Feedly").unwrap();
+        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        let node = app.screen().id("id:feedly-web").unwrap();
+        let host = app.engine().control();
+        let emit = |name: &str, data: Value| {
+            host.dispatch_event(
+                node,
+                nsh_core::EventKind::NativeEvent,
+                nsh_core::EventPayload::Native {
+                    name: name.into(),
+                    data,
+                },
+            )
+        };
+        emit("generation", json!(2));
+        emit("batch", json!(fixture()));
+        app.wait_for("Web story").unwrap();
+        app.press("role:button[Feedly 选项]").unwrap();
+
+        app.press("id:sidebar >> role:button[管理订阅源]").unwrap();
+        app.wait_for("我的订阅").unwrap();
+        app.press("role:button[重新整理]").unwrap();
+        app.wait_for("应用到所选来源").unwrap();
+        app.on_dialog(|_| nsh_testing::DialogAnswer::Press("取消".into()));
+        app.press("role:button[应用到所选来源]").unwrap();
+        app.settle();
+        assert!(writes(&app).is_empty());
+        app.press("所有文件夹").unwrap();
+        app.press("role:option[News]").unwrap();
+        app.press("全部来源").unwrap();
+        app.press("role:option[无法访问]").unwrap();
+        app.wait_for("没有匹配的订阅源").unwrap();
+        app.press("role:button[文件夹]").unwrap();
+        app.wait_for("新文件夹名称").unwrap();
+        app.type_text("text:新文件夹名称", "Science").unwrap();
+        app.press("role:button[创建]").unwrap();
+        let job = writes(&app).pop().unwrap();
+        assert_eq!(
+            job.change,
+            Change::Manage {
+                action: Operation::Create {
+                    label: "Science".into()
+                }
+            }
+        );
+        emit("written", json!([job.ticket, 1]));
+        app.settle();
+        app.on_dialog(|_| nsh_testing::DialogAnswer::Press("取消".into()));
+        app.press("role:button[删除文件夹]").unwrap();
+        app.settle();
+        assert_eq!(writes(&app).len(), 1);
+        app.press("role:button[发现]").unwrap();
+        app.type_text("text:输入网站地址或关键词", "Design")
+            .unwrap();
+        app.press("role:button[搜索]").unwrap();
+        let search = writes(&app).pop().unwrap();
+        assert_eq!(
+            search.change,
+            Change::Manage {
+                action: Operation::Search {
+                    query: "Design".into()
+                }
+            }
+        );
+        let hit = json!({"title":"A new journal","website":"https://example.test/","key":"feed/https://example.test/found"});
+        emit("results", json!([job.ticket, [hit]]));
+        app.settle();
+        assert!(!app.screen().matches("A new journal").unwrap());
+        emit("results", json!([search.ticket, [hit]]));
+        app.wait_for("A new journal").unwrap();
+        app.press("role:button[添加到News]").unwrap();
+        let follow = writes(&app).pop().unwrap();
+        assert_eq!(
+            follow.change,
+            Change::Manage {
+                action: Operation::Assign {
+                    keys: vec![hit["key"].as_str().unwrap().to_string()],
+                    from: None,
+                    to: vec!["user/demo/category/news".into()]
+                }
+            }
+        );
+        emit("written", json!([follow.ticket, 1]));
+        app.settle();
+        app.press("role:button[更多]").unwrap();
+        app.press("role:button[邮件简报]").unwrap();
+        app.wait_for("返回阅读器").unwrap();
+        assert_eq!(app.screen().id("id:feedly-web").unwrap(), node);
+        assert!(app.screen().commands().iter().any(|(_,c)|matches!(c,nsh_core::Command::Native{name,args} if name.as_ref()=="sourcePage" && args=="newsletters")));
+    }
+
+    #[test]
+    fn catalog_handles_multiple_folders_favorites_and_remote_removal() {
+        let mut c = Collector::default();
+        let id = "user/demo/category/news";
+        let second = "user/demo/category/two";
+        let key = "feed/https://example.test/rss";
+        let mut groups: Vec<Value> = serde_json::from_slice(GROUPS).unwrap();
+        groups[0]["feeds"][0]["velocity"] = json!(5);
+        groups[0]["feeds"][0]["numReadEntriesPastMonth"] = json!(15);
+        groups.push(json!({"id":second,"label":"Also","feeds":groups[0]["feeds"]}));
+        groups.push(json!({"id":"user/demo/category/empty","label":"Empty","feeds":[]}));
+        c.receive(2, Endpoint::Profile, PROFILE).unwrap();
+        let prefs = json!({"emptyCategories":"show","favoritesOrderingId":[key,"user/demo/tag/board",id],"categoriesOrderingId":format!(r#"["{second}","{id}"]"#),"secret":"discard-me"});
+        c.receive(
+            2,
+            Endpoint::Preferences,
+            &serde_json::to_vec(&prefs).unwrap(),
+        )
+        .unwrap();
+        c.receive(2, Endpoint::Stream(STREAM.into()), ITEMS)
+            .unwrap();
+        let b = c
+            .receive(
+                2,
+                Endpoint::Collections,
+                &serde_json::to_vec(&groups).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let name = new_profile().unwrap();
+        let db = Library::open(std::path::Path::new(":memory:")).unwrap();
+        db.toggle_folder(true, "News").unwrap();
+        db.sync_reader(&name, b.catalog.as_ref(), &b.user, &b.feeds, &b.entries)
+            .unwrap();
+        let catalog = db.catalog().unwrap();
+        assert_eq!(catalog.groups.len(), 3);
+        assert!(catalog.show_empty);
+        assert_eq!(catalog.groups[0].id, second);
+        assert!(catalog.groups[1].collapsed);
+        assert!(catalog.groups[2].keys.is_empty());
+        assert_eq!(catalog.details[key].reads, Some(15));
+        assert_eq!(catalog.favorites, [key, id]);
+        assert!(
+            !serde_json::to_string(&catalog)
+                .unwrap()
+                .contains("discard-me")
+        );
+        db.collapse_groups(true).unwrap();
+        assert!(db.catalog().unwrap().groups.iter().all(|g| g.collapsed));
+        db.collapse_groups(false).unwrap();
+        assert!(db.catalog().unwrap().groups.iter().all(|g| !g.collapsed));
+        assert_eq!(db.feeds().unwrap().len(), 1);
+        for f in [
+            Filter::All,
+            Filter::Collection(id.into()),
+            Filter::Collection(second.into()),
+        ] {
+            assert_eq!(db.list(&f, "").unwrap().len(), 1);
+        }
+        db.sync_reader(&name, Some(&Catalog::default()), &b.user, &[], &[])
+            .unwrap();
+        assert!(db.feeds().unwrap().is_empty());
+        assert!(db.list(&Filter::All, "").unwrap().is_empty());
+        db.sync_reader(&name, Some(&catalog), &b.user, &b.feeds, &[])
+            .unwrap();
+        assert_eq!(db.list(&Filter::All, "").unwrap()[0].title, "Web story");
+    }
+
+    #[test]
+    fn confirmed_stream_cutoff_preserves_newer_stories_and_pending_edits() {
+        let mut b = fixture();
+        b.entries[0].1.date = 15;
+        let mut newer = b.entries[0].clone();
+        newer.1.guid = "recent".into();
+        newer.1.date = 20;
+        b.entries.push(newer);
+        let db = Library::open(std::path::Path::new(":memory:")).unwrap();
+        db.sync_reader(
+            &new_profile().unwrap(),
+            b.catalog.as_ref(),
+            &b.user,
+            &b.feeds,
+            &b.entries,
+        )
+        .unwrap();
+        db.confirm_stream_read("user/demo/category/news", 16000)
+            .unwrap();
+        let list = db.list(&Filter::All, "").unwrap();
+        assert!(!list[0].read && list[1].read);
+        db.mark(&[list[1].id], false, false).unwrap();
+        db.confirm_stream_read(&b.feeds[0].key, 22000).unwrap();
+        let list = db.list(&Filter::All, "").unwrap();
+        assert!(list[0].read && !list[1].read);
+        assert_eq!(db.pending(false, false).unwrap(), ["one"]);
+    }
+
+    #[test]
+    fn source_routes_stay_inside_feedly_and_reject_invalid_operations() {
+        use super::super::sources::page;
+        for route in [
+            "home",
+            "https://other.test",
+            "source:javascript:bad",
+            "folder:../bad",
+            "organize:",
+        ] {
+            assert!(page(route).is_none());
+        }
+        for route in [
+            "rss",
+            "opml",
+            "filters",
+            "newsletters",
+            "social",
+            "alerts",
+            "team",
+            "reddit",
+            "ai",
+            "discover",
+            "organize",
+            "similar:feed/https://a?q=1#id",
+            "source:feed/https://a?q=1#id",
+            "folder:user/demo/category/test",
+        ] {
+            let path = page(route).unwrap();
+            assert!(reader(&path), "{path}");
+            assert!(!path.contains('#'));
+        }
+        assert!(page("organize:feed/https://example.test").is_none());
+        assert_eq!(
+            page("organize:user/demo/category/news").unwrap(),
+            "https://feedly.com/i/organize/me?feed=user%2Fdemo%2Fcategory%2Fnews"
+        );
+        let invalid = Operation::Assign {
+            keys: vec!["feed/test".into()],
+            from: Some("user/x/category/news".into()),
+            to: vec![],
+        };
+        assert!(!invalid.valid("demo"));
+        assert!(
+            !Operation::DeleteFolder {
+                id: "user/demo/category/global.all".into()
+            }
+            .valid("demo")
+        );
+        assert!(!Operation::Unfollow { keys: vec![] }.valid("demo"));
     }
 }

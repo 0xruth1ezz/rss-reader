@@ -7,6 +7,7 @@ export type Filter =
   | "Starred"
   | { Account: boolean }
   | { Folder: [boolean, string] }
+  | { Collection: string }
   | { Feed: string };
 export type Feed = {
   key: string;
@@ -29,7 +30,38 @@ export type Summary = {
 };
 export type Article = Summary & { html: string; url: string; byline: string };
 export type ReadScope = "All" | "Unread" | "Read";
+export type Group = { id: string; name: string; keys: string[]; collapsed: boolean };
+export type SourceHit = { key: string; title: string; website: string };
+export type Management = { page?: "feeds" | "folders" | "discover" | "more"; key?: string; folder?: string };
+export type Operation =
+  | { op: "create"; label: string }
+  | { op: "renameFolder"; id: string; label: string }
+  | { op: "deleteFolder"; id: string }
+  | { op: "rename"; key: string; title: string }
+  | { op: "assign"; keys: string[]; from: string | null; to: string[] }
+  | { op: "organize"; keys: string[]; to: string[] }
+  | { op: "unfollow"; keys: string[] }
+  | { op: "readStream"; id: string; days: number }
+  | { op: "favorite"; id: string; enabled: boolean }
+  | { op: "reorder"; id: string; down: boolean; favorites: boolean }
+  | { op: "refreshCatalog" }
+  | { op: "loadStream"; id: string }
+  | { op: "showEmpty"; enabled: boolean }
+  | { op: "alphabetize" }
+  | { op: "search"; query: string };
 interface Model {
+  catalog: {
+    show_empty: boolean;
+    groups: Group[];
+    favorites: string[];
+    order: string[];
+    details: Record<
+      string,
+      { website: string; state: string; updated: number; reads: number | null; velocity: number | null }
+    >;
+  };
+  destination: [number, string];
+  hits: SourceHit[] | null;
   fatal?: string;
   scope: ReadScope;
   filter: Filter;
@@ -44,7 +76,7 @@ interface Model {
   login: boolean;
   web: boolean;
   webReady: boolean;
-  write: { ticket: number; change: { kind: "mark" | "subscription" } } | null;
+  write: { ticket: number; generation: number; change: { kind: "mark" | "subscription" | "manage" } } | null;
   writeError: string;
   pending: boolean;
   legacy: boolean;
@@ -59,6 +91,10 @@ interface Model {
   widths: [number, number];
 }
 interface Actions {
+  manage: Operation;
+  webPage: string;
+  feedlyOpml: boolean;
+  collapseGroups: boolean;
   toggleFolder: [boolean, string];
   scope: ReadScope;
   refresh: null;
