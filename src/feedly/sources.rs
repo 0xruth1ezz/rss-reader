@@ -126,6 +126,43 @@ impl Ordering {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Operation {
+    Keyword {
+        query: String,
+    },
+    Newsletter {
+        id: String,
+        title: String,
+    },
+    Website {
+        id: String,
+        title: String,
+        url: String,
+        selector: String,
+    },
+    AiFeed {
+        id: String,
+        title: String,
+        scope: String,
+        query: String,
+    },
+    Mutes {
+        id: String,
+        term: Option<String>,
+        remove: Option<String>,
+    },
+    Teams,
+    TeamSource {
+        id: String,
+        key: String,
+        add: bool,
+    },
+    Similar {
+        key: String,
+    },
+    Subscribe {
+        label: String,
+        keys: Vec<String>,
+    },
     Search {
         query: String,
     },
@@ -208,6 +245,47 @@ impl Operation {
             !keys.is_empty() && keys.len() <= 1000 && keys.iter().all(|k| source(k))
         };
         match self {
+            Self::Keyword { query } => name(query),
+            Self::Newsletter { id, title } => folder(id) && name(title),
+            Self::Website {
+                id,
+                title,
+                url,
+                selector,
+            } => {
+                folder(id)
+                    && name(title)
+                    && url.len() <= 4096
+                    && web_url(url).is_ok()
+                    && selector.len() <= 512
+            }
+            Self::AiFeed {
+                id,
+                title,
+                scope,
+                query,
+            } => folder(id) && folder(scope) && id != scope && name(title) && name(query),
+            Self::Mutes { id, term, remove } => {
+                folder(id)
+                    && term.as_deref().is_none_or(name)
+                    && remove
+                        .as_ref()
+                        .is_none_or(|s| !s.is_empty() && s.len() <= 4096)
+                    && !(term.is_some() && remove.is_some())
+            }
+            Self::Teams => true,
+            Self::TeamSource { id, key, add } => {
+                name(id) && source(key) && (!add || web_url(&key[5..]).is_ok())
+            }
+            Self::Subscribe { label, keys } => {
+                name(label)
+                    && keys_ok(keys)
+                    && keys.iter().all(|key| {
+                        key.strip_prefix("feed/")
+                            .is_some_and(|s| web_url(s).is_ok())
+                    })
+            }
+            Self::Similar { key } => source(key),
             Self::Search { query } => name(query) && query.chars().count() >= 2,
             Self::Create { label } => name(label),
             Self::RenameFolder { id, label } => folder(id) && name(label),
@@ -244,6 +322,15 @@ impl Operation {
     }
     pub fn prompt(&self) -> Option<String> {
         Some(match self {
+            Self::TeamSource { add, .. } => if *add {
+                "将此订阅源加入选定的共享团队文件夹？"
+            } else {
+                "从选定的共享团队文件夹移除此来源？"
+            }
+            .into(),
+            Self::Mutes {
+                remove: Some(_), ..
+            } => "删除这条 Feedly 静音规则？".into(),
             Self::Organize { keys, to } => format!(
                 "将这 {} 个订阅源统一放入所选的 {} 个个人文件夹，并从其余个人文件夹移除？",
                 keys.len(),
@@ -297,64 +384,87 @@ impl Hit {
     }
 }
 
-// The native host owns the route table. Neither a feed URL nor UI input
-// becomes an arbitrary navigation target.
-pub fn page(route: &str) -> Option<String> {
-    let mut url = url::Url::parse("https://feedly.com/i/").ok()?;
-    let suffix = match route {
-        "discover" => "discover",
-        "organize" => "organize/me",
-        "team" => "organize/team",
-        "newsletters" => "discover/newsletters",
-        "reddit" => "discover/redditFeeds",
-        "social" => "discover/twitterFeeds",
-        "alerts" => "discover/keywordAlerts",
-        "rss" => "rssBuilder",
-        "filters" => "filters",
-        "opml" => "cortex",
-        "ai" => "aiFeeds",
-        _ => {
-            let (view, id) = route.split_once(':')?;
-            if id.len() > 4096 || id.contains('\0') {
-                return None;
-            }
-            if id.starts_with("user/") && id.contains("/category/") {
-                match view {
-                    "folder" => {
-                        url.path_segments_mut().ok()?.pop_if_empty().extend([
-                            "collection",
-                            "content",
-                            id,
-                        ]);
-                    }
-                    // The organizer's "feed" parameter identifies a folder.
-                    "organize" => {
-                        url.set_path("/i/organize/me");
-                        url.query_pairs_mut().append_pair("feed", id);
-                    }
-                    _ => return None,
-                }
-            } else if id.starts_with("feed/") && id.len() > 5 {
-                match view {
-                    "source" => {
-                        url.path_segments_mut().ok()?.pop_if_empty().extend([
-                            "subscription",
-                            "content",
-                            id,
-                        ]);
-                    }
-                    "similar" => {
-                        url.set_path("/i/discover");
-                        url.query_pairs_mut()
-                            .append_pair("query", &format!("leo/{id}"));
-                    }
-                    _ => return None,
-                }
-            } else {
-                return None;
-            }
-            return Some(url.to_string());
+/// Validate the entire paste before asking the page to change anything.
+pub fn feed_keys(input: &str) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut keys = vec![];
+    for (i, raw) in input
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .enumerate()
+    {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
         }
-    };
-    url.join(suffix).ok().map(Into::into)
+        let n = i + 1;
+        ensure!(
+            !line.chars().any(|c| c.is_whitespace() || c.is_control()) && !line.contains('\\'),
+            "第 {n} 行网址格式不正确"
+        );
+        let link = if line.contains("://") {
+            line.to_owned()
+        } else {
+            format!("https://{line}")
+        };
+        let url = web_url(&link)
+            .with_context(|| format!("第 {n} 行需要有效的 HTTP 或 HTTPS 订阅地址"))?;
+        let key = format!("feed/{url}");
+        ensure!(key.len() <= 4096, "第 {n} 行网址过长");
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    }
+    ensure!(!keys.is_empty(), "请填写订阅源网址");
+    ensure!(keys.len() <= 1000, "一次最多添加 1,000 个订阅源");
+    Ok(keys)
+}
+
+// The result shape is fixed per request. Never forward a page object to the UI.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ToolResult {
+    Newsletter {
+        email: String,
+    },
+    Mutes {
+        id: String,
+        items: Vec<(String, String)>,
+    },
+    Teams {
+        groups: Vec<TeamGroup>,
+    },
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TeamGroup {
+    id: String,
+    label: String,
+    feeds: Vec<(String, String)>,
+}
+impl ToolResult {
+    pub fn matches(&self, action: &Operation) -> bool {
+        match (self, action) {
+            (Self::Newsletter { email }, Operation::Newsletter { .. }) => {
+                email.contains('@') && email.len() <= 320 && !email.chars().any(char::is_whitespace)
+            }
+            (Self::Mutes { id, items }, Operation::Mutes { id: target, .. }) => {
+                id == target
+                    && items
+                        .iter()
+                        .all(|(k, t)| k.len() <= 4096 && t.len() <= 1024)
+            }
+            (Self::Teams { groups }, Operation::Teams | Operation::TeamSource { .. }) => {
+                groups.iter().all(|g| {
+                    g.id.len() <= 512
+                        && g.label.len() <= 1024
+                        && g.feeds.iter().all(|(key, title)| {
+                            key.starts_with("feed/") && key.len() <= 4096 && title.len() <= 1024
+                        })
+                })
+            }
+            _ => false,
+        }
+    }
 }

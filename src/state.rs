@@ -13,8 +13,9 @@ pub struct State {
     db: Signal<Rc<Library>>,
     pub feeds: Signal<Vec<Feed>>,
     pub catalog: Signal<feedly::sources::Catalog>,
+    pub tool_result: Signal<Option<feedly::sources::ToolResult>>,
     pub hits: Signal<Option<Vec<feedly::sources::Hit>>>,
-    pub destination: Signal<(u64, String)>,
+    pub unread_sources: Signal<bool>,
     pub rows: Signal<Vec<Article>>,
     pub selection: Signal<Option<Article>>,
     pub filter: Signal<Filter>,
@@ -44,6 +45,7 @@ pub struct State {
 impl State {
     pub fn new(db: Library) -> Self {
         let profile = db.web_profile();
+        let unread_sources = db.unread_sources();
         let status = match &profile {
             Ok(_) => String::new(),
             Err(error) => format!("无法恢复 Feedly 登录。{error}"),
@@ -55,8 +57,9 @@ impl State {
             db: signal_with(Rc::new(db), SignalEquals::Never),
             feeds: signal_with(vec![], SignalEquals::Never),
             catalog: signal(Default::default()),
+            tool_result: signal(None),
             hits: signal(None),
-            destination: signal((0, String::new())),
+            unread_sources: signal(unread_sources),
             rows: signal_with(vec![], SignalEquals::Never),
             selection: signal_with(None, SignalEquals::Never),
             filter: signal(Filter::All),
@@ -88,7 +91,7 @@ impl State {
             set_timeout(Duration::from_secs(30), move || {
                 if a.restoring.get_untracked() {
                     a.restoring.set(false);
-                    a.web_message("未能确认 Feedly 登录。请打开网页检查连接或重新登录。");
+                    a.web_message("未能确认 Feedly 登录。请检查连接或重新登录。");
                 }
             });
         }
@@ -179,12 +182,12 @@ impl State {
             }
         }
     }
-    pub fn begin(self, enabled: bool) {
+    pub fn close_add(self) {
         self.remote_add.set(false);
         self.editing.set(None);
         self.draft.set(String::new());
         self.folder.set(String::new());
-        self.adding.set(enabled);
+        self.adding.set(false);
     }
     pub fn edit(self, feed: Feed) {
         self.remote_add.set(false);
@@ -201,7 +204,7 @@ impl State {
                 &self.folder.get_untracked(),
             ) {
                 Ok(()) => {
-                    self.begin(false);
+                    self.close_add();
                     self.reload();
                     self.status.set("已保存".into())
                 }
@@ -212,19 +215,28 @@ impl State {
         if self.busy.get_untracked() {
             return;
         }
-        let mut key = self.draft.get_untracked().trim().to_owned();
-        if !key.contains("://") {
-            key = format!("https://{key}")
-        }
         let folder = self.folder.get_untracked().trim().to_owned();
         if self.remote_add.get_untracked() {
             if folder.is_empty() {
                 self.status.set("请填写 Feedly 文件夹名称".into());
                 return;
             }
+            let keys = match feedly::sources::feed_keys(&self.draft.get_untracked()) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    self.status.set(e.to_string());
+                    return;
+                }
+            };
             if self.web_open() {
-                let result = local::web_url(&key)
-                    .and_then(|url| self.web_subscription(true, format!("feed/{url}"), folder));
+                let result = if keys.len() == 1 {
+                    self.web_subscription(true, keys[0].clone(), folder)
+                } else {
+                    self.manage(feedly::sources::Operation::Subscribe {
+                        label: folder,
+                        keys,
+                    })
+                };
                 if let Err(e) = result {
                     self.status.set(e.to_string())
                 }
@@ -232,10 +244,24 @@ impl State {
             }
             self.start("正在添加 Feedly 订阅…", async move {
                 let session = self.session.get_untracked().context("请先登录 Feedly")?;
-                let key = format!("feed/{}", local::web_url(&key)?);
-                feedly::subscription(session.clone(), self.db().account()?, key, folder, true)
-                    .await?;
-                self.begin(false);
+                let account = self.db().account()?;
+                for (i, key) in keys.into_iter().enumerate() {
+                    if let Err(error) = feedly::subscription(
+                        session.clone(),
+                        account.clone(),
+                        key,
+                        folder.clone(),
+                        true,
+                    )
+                    .await
+                    {
+                        if i > 0 {
+                            let _ = feedly::sync(self.db(), session).await;
+                        }
+                        return Err(error.context(format!("已提交 {i} 个订阅源，请刷新后核对")));
+                    }
+                }
+                self.close_add();
                 feedly::sync(self.db(), session)
                     .await
                     .context("订阅请求已提交，刷新失败")?;
@@ -243,6 +269,14 @@ impl State {
                 Ok("已提交 Feedly 订阅".into())
             });
             return;
+        }
+        let mut key = self.draft.get_untracked().trim().to_owned();
+        if key.contains(['\r', '\n']) {
+            self.status.set("本地订阅请每次添加一个地址".into());
+            return;
+        }
+        if !key.contains("://") {
+            key = format!("https://{key}")
         }
         self.start("正在查找订阅源…", async move {
             let (feed, items) = blocking(move || {
@@ -350,11 +384,14 @@ impl State {
         self.web_profile.with_untracked(Option::is_some)
     }
     pub fn open_web(self) -> Result<()> {
+        if self.web_ready.get_untracked() {
+            return Ok(());
+        }
         if self.busy.get_untracked() || self.session.with_untracked(Option::is_some) {
             return Ok(());
         }
         if !self.web_open() {
-            self.begin(false);
+            self.close_add();
             self.web_generation.set(0);
             self.web_notice
                 .set("请登录 Feedly。确认账户和订阅后，网页将自动转入后台。".into());
@@ -412,6 +449,16 @@ impl State {
                     self.web_generation.set(id);
                 }
             }
+            "toolResult"=>{
+                if let Ok((ticket,reply))=serde_json::from_value::<(u64,feedly::sources::ToolResult)>(event.data.clone())
+                    && self.verified.get_untracked()
+                    && self.write.with_untracked(|job| job.as_ref().is_some_and(|job|
+                      job.ticket==ticket && job.generation==self.web_generation.get_untracked()
+                      && matches!(&job.change,feedly::web::Change::Manage{action} if reply.matches(action)))) {
+                    self.tool_result.set(Some(reply));
+                    self.written(ticket,1);
+                }
+            }
             "results" => {
                 if let Ok((ticket, hits)) =
                     serde_json::from_value::<(u64, Vec<feedly::sources::Hit>)>(event.data.clone())
@@ -422,6 +469,7 @@ impl State {
                                     job.change,
                                     feedly::web::Change::Manage {
                                         action: feedly::sources::Operation::Search { .. }
+                                            | feedly::sources::Operation::Similar { .. } | feedly::sources::Operation::Keyword{..}
                                     }
                                 )
                         })
@@ -457,7 +505,7 @@ impl State {
                 self.web_notice.set("正在载入订阅…".to_owned())
             }
             "unavailable" if event.data.as_u64() == Some(self.web_generation.get_untracked()) => {
-                self.web_message("无法读取本次网页数据，请在 Feedly 网页选择 All 或刷新。")
+                self.web_message("未收到有效的 Feedly 数据，请刷新。")
             }
             "batch" => {
                 let Ok(batch) = serde_json::from_value::<feedly::web::Batch>(event.data.clone())
@@ -483,6 +531,9 @@ impl State {
                         self.status.set(format!("已停止网页读取。{error}"));
                     }
                     return;
+                }
+                if let Some(counts)=&batch.counts && let Err(err)=self.db().receive_counts(counts){
+                    self.status.set(err.to_string());
                 }
                 self.verified.set(true);
                 self.reload();
@@ -559,11 +610,12 @@ impl State {
     pub fn disconnect(self) -> Result<()> {
         if let Some(_profile) = self.web_profile.get_untracked() {
             self.db().forget_profile()?;
+            self.tool_result.set(None);
             self.hits.set(None);
             self.invalidate_page();
             self.write_error.set(String::new());
             if self.remote_add.get_untracked() {
-                self.begin(false);
+                self.close_add();
             }
             #[cfg(windows)]
             feedly::login::discard_on_close(_profile);
@@ -580,7 +632,7 @@ impl State {
         }
         self.session.set(None);
         if self.remote_add.get_untracked() {
-            self.begin(false)
+            self.close_add()
         }
         self.status.set(String::new());
         Ok(())

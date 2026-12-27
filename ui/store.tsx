@@ -32,8 +32,24 @@ export type Article = Summary & { html: string; url: string; byline: string };
 export type ReadScope = "All" | "Unread" | "Read";
 export type Group = { id: string; name: string; keys: string[]; collapsed: boolean };
 export type SourceHit = { key: string; title: string; website: string };
-export type Management = { page?: "feeds" | "folders" | "discover" | "more"; key?: string; folder?: string };
+export type Management = {
+  page?: "feeds" | "folders" | "discover" | "more";
+  key?: string;
+  origin?: string;
+  folder?: string;
+};
+export type ToolResult =
+  | { kind: "newsletter"; email: string }
+  | { kind: "mutes"; id: string; items: [string, string][] }
+  | { kind: "teams"; groups: { id: string; label: string; feeds: [string, string][] }[] };
 export type Operation =
+  | { op: "website"; id: string; title: string; url: string; selector: string }
+  | { op: "newsletter"; id: string; title: string }
+  | { op: "aiFeed"; id: string; title: string; query: string; scope: string }
+  | { op: "mutes"; id: string; term?: string; remove?: string }
+  | { op: "teams" }
+  | { op: "teamSource"; id: string; key: string; add: boolean }
+  | { op: "keyword"; query: string }
   | { op: "create"; label: string }
   | { op: "renameFolder"; id: string; label: string }
   | { op: "deleteFolder"; id: string }
@@ -48,8 +64,10 @@ export type Operation =
   | { op: "loadStream"; id: string }
   | { op: "showEmpty"; enabled: boolean }
   | { op: "alphabetize" }
+  | { op: "similar"; key: string }
   | { op: "search"; query: string };
 interface Model {
+  toolResult: ToolResult | null;
   catalog: {
     show_empty: boolean;
     groups: Group[];
@@ -60,7 +78,7 @@ interface Model {
       { website: string; state: string; updated: number; reads: number | null; velocity: number | null }
     >;
   };
-  destination: [number, string];
+  unreadSources: boolean;
   hits: SourceHit[] | null;
   fatal?: string;
   scope: ReadScope;
@@ -92,7 +110,7 @@ interface Model {
 }
 interface Actions {
   manage: Operation;
-  webPage: string;
+  unreadSources: boolean;
   feedlyOpml: boolean;
   collapseGroups: boolean;
   toggleFolder: [boolean, string];
@@ -104,7 +122,8 @@ interface Actions {
   read: null;
   star: null;
   all: null;
-  begin: boolean;
+  markScope: Filter;
+  begin: boolean | [boolean, string];
   cancel: null;
   add: [string, string];
   edit: string;
@@ -113,7 +132,6 @@ interface Actions {
   importMarks: null;
   forget: null;
   web: null;
-  hide: null;
   disconnect: null;
   sync: null;
   api: null;

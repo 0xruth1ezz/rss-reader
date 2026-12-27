@@ -291,7 +291,7 @@ function Start() {
         </Text>
         <If when={empty()}>
           <View style={{ ...line, gap: 12 }}>
-            <Tool label="添加订阅" primary press={() => send("begin", false)} />
+            <Tool label="添加订阅" primary press={() => send("begin", state().webReady || state().connected)} />
             <Tool label="导入订阅" outline press={() => send("opml", true)} disabled={state().busy} />
           </View>
         </If>

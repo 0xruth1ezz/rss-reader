@@ -1,5 +1,5 @@
 // Evaluated only in the official reader. No message handlers, credentials or
-// caller-supplied URLs. The host polls a status code or a bounded list of search results.
+// arbitrary network requests. The host polls for a status or a bounded, typed result.
 function write(job) {
   if (
     !["https://feedly.com", "https://www.feedly.com"].includes(location.origin) ||
@@ -25,10 +25,20 @@ function write(job) {
   }
   async function organize(net, action) {
     const { op, id, key, keys, from, to } = action;
-    if (op === "search") {
+    if (op === "search" || op === "similar" || op === "keyword") {
       const feeds = app.service("feeds");
-      if (!feeds?.askSearchFeeds) return 4;
-      const found = await feeds.askSearchFeeds(action.query, { fullTerm: true, numResults: 30 });
+      let found;
+      if (op === "keyword") {
+        const alerts = app.service("keywordalerts");
+        if (!alerts?.askSuggestFeed) return 4;
+        found = [await alerts.askSuggestFeed({ keyword: action.query, languageCode: "zh" })];
+      } else if (op === "similar") {
+        if (!feeds?.askFeedRecommendations) return 4;
+        found = (await feeds.askFeedRecommendations(key, 30)).recommendations;
+      } else {
+        if (!feeds?.askSearchFeeds) return 4;
+        found = await feeds.askSearchFeeds(action.query, { fullTerm: true, numResults: 30 });
+      }
       check();
       if (!Array.isArray(found)) return 6;
       current.hits = found
@@ -76,6 +86,67 @@ function write(job) {
     };
     const personal = app.service("personalcollections");
     check();
+    if (op === "teams" || op === "teamSource") {
+      if (!app.hasBusinessAccess?.()) return 9;
+      const team = app.service("enterprisecollections");
+      const teamList = async () => {
+        const rows = decode(await net.GET("!{cloud}/v3/enterprise/collections?withStats=true"));
+        check();
+        if (!Array.isArray(rows) || rows.some((g) => !g.id || !Array.isArray(g.feeds))) throw 6;
+        return rows;
+      };
+      let rows = await teamList();
+      if (op === "teamSource") {
+        if (!app.hasEditorBusinessAccess?.()) return 9;
+        const target = rows.find((g) => g.id === id);
+        if (!target || owned(id)) return 5;
+        if (action.add !== has(target, key)) {
+          if (action.add) await team.askAddFeed(id, { id: key });
+          else await team.askRemoveFeed(id, key);
+          check();
+          rows = await teamList();
+          if (!rows.some((g) => g.id === id && has(g, key) === action.add)) return 7;
+        }
+      }
+      current.details = {
+        kind: "teams",
+        groups: rows.map((g) => ({
+          id: g.id,
+          label: g.label || g.id,
+          feeds: g.feeds
+            .filter((f) => f.id?.startsWith("feed/"))
+            .map((f) => [f.id, String(f.title || f.id.slice(5))]),
+        })),
+      };
+      return 1;
+    }
+    if (op === "mutes") {
+      byId(id);
+      const filters = app.service("personalmutefilters");
+      if (!filters?.askListFilters) return 4;
+      const read = async () => {
+        const rules = await filters.askListFilters({ forceRefresh: true });
+        check();
+        if (!Array.isArray(rules)) throw 6;
+        return rules.filter((rule) => rule.streamId === id && typeof rule.id === "string" && rule.term?.text);
+      };
+      let rules = await read();
+      if (action.term && !rules.some((rule) => rule.term.text === action.term)) {
+        await filters.askSave({ streamId: id, term: { text: action.term }, active: true });
+        check();
+        rules = await read();
+        if (!rules.some((rule) => rule.term.text === action.term)) return 6;
+      }
+      if (action.remove) {
+        if (!rules.some((rule) => rule.id === action.remove)) return 5;
+        await filters.askDelete(action.remove);
+        check();
+        rules = await read();
+        if (rules.some((rule) => rule.id === action.remove)) return 6;
+      }
+      current.details = { kind: "mutes", id, items: rules.map((rule) => [rule.id, rule.term.text]) };
+      return 1;
+    }
     if (op === "refreshCatalog") {
       const preferences = decode(await net.GET("!{cloud}/v3/preferences"));
       check();
@@ -187,6 +258,46 @@ function write(job) {
       groups.some((g) => g.id === target && ids.every((k) => has(g, k)));
     let verify;
     switch (op) {
+      case "newsletter":
+      case "website":
+      case "aiFeed": {
+        const group = byId(id);
+        let source;
+        if (op === "newsletter") {
+          const feeds = app.service("feeds");
+          if (!feeds?.askGenerateNewsletterEmail) return 4;
+          const result = await feeds.askGenerateNewsletterEmail();
+          check();
+          source = result?.feedId;
+          if (!source?.startsWith("feed/") || !result.emailAddress?.includes("@")) return 6;
+          await addTo(group, [{ id: source, title: action.title }]);
+          current.details = { kind: "newsletter", email: result.emailAddress };
+        } else if (op === "website") {
+          const builder = app.service("websitefeeds");
+          if (!builder?.askCreate) return 4;
+          source = await builder.askCreate({
+            categoryId: id,
+            title: action.title,
+            url: action.url,
+            cssSelector: action.selector || undefined,
+          });
+        } else {
+          byId(action.scope);
+          const alerts = app.service("alerts");
+          if (!alerts?.askCreateAlert) return 4;
+          const result = await alerts.askCreateAlert({
+            categoryId: id,
+            title: action.title,
+            layers: [{ type: "matches", salience: "mention", parts: [{ text: action.query }] }],
+            source: { items: [{ id: action.scope, type: "stream" }] },
+          });
+          source = result?.feedId;
+        }
+        check();
+        if (!source?.startsWith("feed/")) return 6;
+        verify = (rows) => ensureIn(rows, id, [source]);
+        break;
+      }
       case "create":
       case "renameFolder": {
         const label = action.label.trim();
@@ -251,9 +362,12 @@ function write(job) {
         for (const folder of folders) await removeFrom(folder, keys);
         verify = (rows) => !rows.some((g) => keys.some((k) => has(g, k)));
         break;
+      case "subscribe":
       case "import": {
         const expected = [];
-        for (const group of action.groups) {
+        const groups =
+          op === "subscribe" ? [{ label: action.label, feeds: keys.map((id) => ({ id })) }] : action.groups;
+        for (const group of groups) {
           check();
           const matches = folders.filter((f) => f.label === group.label);
           if (matches.length > 1) return 5;
@@ -353,7 +467,7 @@ function write(job) {
       current.result = code;
     },
     (error) => {
-      current.result = [2, 3, 5, 6, 7, 8].includes(error) ? error : 2;
+      current.result = [2, 3, 5, 6, 7, 8, 9].includes(error) ? error : 2;
     },
   );
   return 0;

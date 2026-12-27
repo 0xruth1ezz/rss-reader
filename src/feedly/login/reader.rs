@@ -92,7 +92,7 @@ impl Control {
                 job.script().map_err(|_| E_FAIL)?
             } else {
                 format!(
-                    r#"(() => {{ const s = window[Symbol.for("NetNewsWire.currentWrite")]; if(s?.ticket !== {ticket} || !Number.isInteger(s.result)) return 6; return s.result === 1 && Array.isArray(s.hits) ? s.hits.slice(0,40) : s.result; }})()"#
+                    r#"(() => {{ const s = window[Symbol.for("NetNewsWire.currentWrite")]; if(s?.ticket !== {ticket} || !Number.isInteger(s.result)) return 6; if (s.result === 1 && s.details) return s.details; return s.result === 1 && Array.isArray(s.hits) ? s.hits.slice(0,40) : s.result; }})()"#
                 )
             };
             browser.ExecuteScript(
@@ -103,6 +103,15 @@ impl Control {
                             .as_ref()
                             .is_some_and(|r| r.generation.get() == generation)
                     {
+                        if status.is_ok()
+                            && value.starts_with('{')
+                            && value.len() <= 2 * 1024 * 1024
+                            && let Ok(data) =
+                                serde_json::from_str::<crate::feedly::sources::ToolResult>(&value)
+                        {
+                            c.cx.emit("toolResult", serde_json::json!([ticket, data]));
+                            return Ok(());
+                        }
                         if status.is_ok()
                             && value.starts_with('[')
                             && value.len() <= 262144

@@ -5,7 +5,7 @@ import { Sources } from "./Sources";
 import { send, state, type Management } from "./store";
 import { Sidebar } from "./Sidebar";
 import { Stories, Reading } from "./Reading";
-import { AddBar, WebDialog, ApiDialog } from "./Dialogs";
+import { AddDialog, WebDialog, ApiDialog } from "./Dialogs";
 import { line, tone } from "./theme";
 import { Tool } from "./Controls";
 
@@ -43,7 +43,7 @@ function Workspace() {
   });
   const settings = signal<number[] | null>(null);
   const configure = () => {
-    if (!state().login && !settings() && !manage()) settings.set(measured.slice());
+    if (!state().adding && !state().login && !settings() && !manage()) settings.set(measured.slice());
   };
   function resize(sizes: number[]) {
     const pair: [number, number] = [
@@ -55,10 +55,11 @@ function Workspace() {
   }
   keymap.bind("ctrl+shift+l", configure);
   keymap.bind("ctrl+n", () => {
-    if (!manage() && !settings() && !state().login) send("begin", false);
+    if (!manage() && !settings() && !state().login && !state().adding)
+      send("begin", state().webReady || state().connected);
   });
   keymap.bind("ctrl+r", () => {
-    if (!manage() && !settings() && !state().login && !state().busy) send("refresh");
+    if (!state().adding && !manage() && !settings() && !state().login && !state().busy) send("refresh");
   });
   const message = () =>
     state().writeError ||
@@ -68,9 +69,6 @@ function Workspace() {
       : "");
   return (
     <View style={{ flex: 1, backgroundColor: tone().paper }}>
-      <If when={state().adding}>
-        <AddBar />
-      </If>
       <View style={{ flex: 1 }}>
         <ResizablePanelGroup
           axis="horizontal"
@@ -97,7 +95,10 @@ function Workspace() {
                 measured[1] = Math.round(bounds.size.width);
               }}
             >
-              <Stories manage={(target) => manage.set(target)} blocked={!!manage() || !!settings()} />
+              <Stories
+                manage={(target) => manage.set(target)}
+                blocked={!!manage() || !!settings() || state().adding}
+              />
             </View>
           </ResizablePanel>
           <ResizablePanel minSize={minimum[2]}>
@@ -133,6 +134,9 @@ function Workspace() {
         <Tool label="设置栏宽" compact press={configure} />
         <Tool label="恢复栏宽" compact press={() => resize([228, 338])} />
       </View>
+      <If when={state().adding}>
+        <AddDialog />
+      </If>
       <If when={!!manage() && state().webReady && !state().login}>
         <Sources initial={manage()!} close={() => manage.set(null)} />
       </If>

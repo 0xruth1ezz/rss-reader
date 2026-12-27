@@ -92,11 +92,12 @@ impl State {
                     self.verified.set(false);
                     "请重新验证 Feedly 账户"
                 }
-                4 => "Feedly 网页暂不支持此操作，请刷新或使用 API 登录",
+                4 => "Feedly 暂不支持此操作，请刷新后重试",
                 5 => "请检查 Feedly 文件夹是否存在或重名",
                 6 => "Feedly 未确认更改，请刷新核对",
                 7 => "订阅已变化或部分完成，请刷新核对后重试",
                 8 => "不能使用重复的文件夹名称",
+                9 => "此操作需要 Feedly 团队账户或编辑权限",
                 _ => "Feedly 同步失败，请检查网络或账户权限",
             };
             self.write_error.set(warning.to_owned());
@@ -119,7 +120,15 @@ impl State {
         match job.change {
             Change::Mark { star, value, ids } => db.ack(star, value, &ids)?,
             Change::Manage { action } => match action {
-                Operation::Search { .. } => (),
+                Operation::Search { .. } | Operation::Similar { .. } => (),
+                Operation::Website { .. } | Operation::AiFeed { .. } => {
+                    self.status.set("已添加到 Feedly".into())
+                }
+                Operation::Subscribe { .. } => {
+                    self.close_add();
+                    self.choose(Filter::Account(true));
+                    self.refresh_web();
+                }
                 Operation::ReadStream { id, as_of, .. } => {
                     db.confirm_stream_read(&id, as_of)?;
                     self.refresh_web();
@@ -136,7 +145,7 @@ impl State {
             },
             Change::Subscription { add, key, folder } => {
                 if add {
-                    self.begin(false);
+                    self.close_add();
                 } else {
                     if !self.catalog.with_untracked(|c| {
                         c.groups
@@ -155,6 +164,7 @@ impl State {
     }
 
     pub(super) fn invalidate_page(self) {
+        self.tool_result.set(None);
         self.verified.set(false);
         if self.write.with_untracked(Option::is_some) {
             self.write.set(None);
@@ -186,32 +196,8 @@ impl State {
     }
 }
 
-use feedly::sources::{self, ImportFeed, ImportGroup, Operation};
+use feedly::sources::{ImportFeed, ImportGroup, Operation};
 impl State {
-    pub fn open_source_page(self, route: &str) -> Result<()> {
-        anyhow::ensure!(
-            self.web_ready.get_untracked() && self.write.with_untracked(Option::is_none),
-            "请先完成 Feedly 同步"
-        );
-        anyhow::ensure!(sources::page(route).is_some(), "无效的 Feedly 页面");
-        if let Some(id) = route
-            .strip_prefix("folder:")
-            .or_else(|| route.strip_prefix("organize:"))
-        {
-            anyhow::ensure!(
-                self.catalog
-                    .with_untracked(|c| c.groups.iter().any(|g| g.id == id)),
-                "该文件夹已移除"
-            );
-        }
-        self.login.set(true);
-        self.destination.update(|(n, path)| {
-            *n += 1;
-            *path = route.to_owned()
-        });
-        Ok(())
-    }
-
     pub fn manage(self, action: Operation) -> Result<()> {
         let user = self.db().account()?;
         anyhow::ensure!(action.valid(&user), "请检查订阅源、名称或文件夹");
@@ -227,7 +213,16 @@ impl State {
             if let Operation::ReadStream { days, as_of, .. } = &mut action {
                 *as_of = chrono::Utc::now().timestamp_millis() - i64::from(*days) * 86_400_000;
             }
-            if matches!(action, Operation::Search { .. }) {
+            if matches!(
+                action,
+                Operation::Mutes { .. } | Operation::Newsletter { .. } | Operation::Teams
+            ) {
+                self.tool_result.set(None);
+            }
+            if matches!(
+                action,
+                Operation::Keyword { .. } | Operation::Search { .. } | Operation::Similar { .. }
+            ) {
                 self.hits.set(None)
             } else {
                 anyhow::ensure!(!self.db().has_pending()?, "请先完成阅读标记同步");

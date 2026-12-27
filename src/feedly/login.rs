@@ -173,14 +173,13 @@ impl NativeComponent for Login {
         }
         let target = match name {
             "all" => arg.as_str().and_then(web::all_page),
-            "sourcePage" => arg.as_str().and_then(super::sources::page),
             "home" => Some(web::HOME.to_owned()),
             _ => None,
         };
         if let Some(target) = target
             && self.0.navigate_reader(&target).is_err()
         {
-            self.0.error("请打开 Feedly 网页检查登录状态");
+            self.0.error("请检查 Feedly 登录状态");
         }
     }
 }

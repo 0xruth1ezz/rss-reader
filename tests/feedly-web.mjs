@@ -93,6 +93,7 @@ function fixture() {
   };
   const location = { origin: "https://feedly.com", pathname: "/i/my/me" };
   const feeds = {
+    askFeedRecommendations: async (id) => ({ recommendations: [{ id, title: "Related" }] }),
     askSearchFeeds: async (query) => [
       { id: key, title: query, website: "javascript:alert(0)", private: "omit" },
       { id: "invalid", title: "other" },
@@ -342,4 +343,116 @@ test("exact folder selection requires at least one confirmed destination before 
     [0, 2, 2],
   );
   assert.equal(await manage("refreshCatalog"), 1);
+});
+
+test("batch subscriptions resolve the folder once, chunk, verify and retry without duplicates", async () => {
+  const { manage, folders, personalcollections, calls } = sources();
+  const keys = Array.from({ length: 122 }, (_, i) => "feed/https://news.test/" + i);
+  const add = personalcollections.askAddFeeds;
+  let batches = 0;
+  personalcollections.askAddFeeds = async (id, items) => {
+    if (++batches === 2) throw Error("offline");
+    await add(id, items);
+  };
+  assert.equal(await manage("subscribe", { label: "Weekend", keys }), 2);
+  assert.equal(folders[2].feeds.length, 100);
+  assert.equal(await manage("subscribe", { label: "Weekend", keys }), 1);
+  assert.equal(await manage("subscribe", { label: "Weekend", keys }), 1);
+  assert.deepEqual(
+    folders[2].feeds.map((f) => f.id),
+    keys,
+  );
+  assert.deepEqual(calls, ["create", "copy", "copy"]);
+  folders.push({ ...folders[2] });
+  assert.equal(await manage("subscribe", { label: "Weekend", keys }), 5);
+});
+test("related feeds are returned for native display", async () => {
+  const { window, manage } = sources();
+  assert.equal(await manage("similar", { key }), 1);
+  assert.equal(window[Symbol.for("NetNewsWire.currentWrite")].hits[0].title, "Related");
+});
+
+test("personal advanced sources require a real destination and a read-back", async () => {
+  const { manage, window, folders } = sources();
+  const app = window.streets;
+  const service = app.service;
+  const emailAddress = "demo@example.test";
+  const feedId = "feed/https://example.test/letter";
+  const websiteId = "feed/https://example.test/rssbuilder";
+  const aiId = "feed/https://example.test/ai";
+  const services = {
+    keywordalerts: { askSuggestFeed: async ({ keyword }) => ({ id: key, title: keyword }) },
+    feeds: { askGenerateNewsletterEmail: async () => ({ emailAddress, feedId, other: "not visible" }) },
+    websitefeeds: {
+      askCreate: async (opts) => {
+        assert.equal(opts.categoryId, target);
+        folders[1].feeds.push({ id: websiteId });
+        return websiteId;
+      },
+    },
+    alerts: {
+      askCreateAlert: async (opts) => {
+        assert.equal(opts.source.items[0].id, origin);
+        assert.equal(opts.categoryId, target);
+        folders[1].feeds.push({ id: aiId });
+        return { feedId: aiId };
+      },
+    },
+  };
+  app.service = (name) => services[name] || service(name);
+  const data = () => window[Symbol.for("NetNewsWire.currentWrite")];
+  assert.equal(await manage("keyword", { query: "journal" }), 1);
+  assert.equal(data().hits[0].title, "journal");
+  assert.equal(await manage("newsletter", { id: "user/another/category/other", title: "Wrong" }), 5);
+  assert.equal(await manage("newsletter", { id: target, title: "Letter" }), 1);
+  assert.equal(data().details.email, emailAddress);
+  assert.equal(data().details.other, undefined);
+  assert.equal(await manage("website", { id: target, url: "https://example.test", title: "RSS" }), 1);
+  assert.equal(await manage("aiFeed", { id: target, scope: origin, query: "paper", title: "AI" }), 1);
+  services.websitefeeds.askCreate = async () => "feed/missing";
+  assert.equal(await manage("website", { id: target, url: "https://example.test", title: "RSS" }), 7);
+});
+test("personal mute filter writes check folder ownership and removal is scoped", async () => {
+  const { manage, window } = sources();
+  const app = window.streets;
+  const service = app.service;
+  let rules = [{ id: "different", term: { text: "demo" }, streamId: target }];
+  const filters = {
+    askListFilters: async () => rules,
+    askSave: async (rule) => rules.push({ ...rule, id: "mine" }),
+    askDelete: async (id) => {
+      rules = rules.filter((r) => r.id !== id);
+    },
+  };
+  app.service = (name) => (name === "personalmutefilters" ? filters : service(name));
+  assert.equal(await manage("mutes", { id: origin, term: "hello" }), 1);
+  assert.equal(await manage("mutes", { id: origin, remove: "different" }), 5);
+  assert.equal(await manage("mutes", { id: origin, remove: "mine" }), 1);
+  assert.equal(rules.length, 1);
+});
+test("team subscription changes require an editor and a server-listed folder", async () => {
+  const { manage, window, net } = sources();
+  const app = window.streets,
+    service = app.service;
+  const id = "enterprise/demo/category/team";
+  const rows = [{ id, label: "Team", feeds: [] }];
+  const get = net.GET;
+  net.GET = async (p) => (p === base + "enterprise/collections?withStats=true" ? rows : get(p));
+  app.service = (name) =>
+    name === "enterprisecollections"
+      ? {
+          askAddFeed: async (_, item) => rows[0].feeds.push(item),
+          askRemoveFeed: async () => rows[0].feeds.pop(),
+        }
+      : service(name);
+  assert.equal(await manage("teams"), 9);
+  app.hasBusinessAccess = () => true;
+  assert.equal(await manage("teams"), 1);
+  assert.equal(await manage("teamSource", { id, key, add: true }), 9);
+  app.hasEditorBusinessAccess = () => true;
+  assert.equal(await manage("teamSource", { id: origin, key, add: true }), 5);
+  assert.equal(await manage("teamSource", { id, key, add: true }), 1);
+  assert.equal(rows[0].feeds.length, 1);
+  assert.equal(await manage("teamSource", { id, key, add: false }), 1);
+  assert.equal(rows[0].feeds.length, 0);
 });

@@ -1,6 +1,7 @@
 import { computed, Image, Scroll, signal, Text, View } from "nsh";
 import { feeds, logo, send, state, type Filter, type Management } from "./store";
 import { bar, focus, font, lift, line, tone } from "./theme";
+import { SourceMenu } from "./SourceMenu";
 import { Glyph, SourceMark, Tool } from "./Controls";
 
 function Nav(p: {
@@ -63,6 +64,8 @@ function Nav(p: {
   );
 }
 
+const sourceId = (f: Filter) => (typeof f === "object" && "Feed" in f ? f.Feed : undefined);
+const folderId = (f: Filter) => (typeof f === "object" && "Collection" in f ? f.Collection : undefined);
 function Account(p: { remote: boolean; manage: (target: Management) => void }) {
   const options = signal(false);
   const groups = computed(() => {
@@ -108,8 +111,13 @@ function Account(p: { remote: boolean; manage: (target: Management) => void }) {
         if (feed) items.push({ title: feed.name, filter: { Feed: id }, count: feed.unread });
         else if (folder) items.push({ title: folder.name, filter: { Collection: id }, count: folder.unread });
       }
-    return items;
+    return items.filter((item) => !state().unreadSources || item.count > 0);
   });
+  const shown = computed(() =>
+    groups().filter((g) =>
+      state().unreadSources ? g.unread > 0 : !g.id || state().catalog.show_empty || g.items.length > 0,
+    ),
+  );
   return (
     <View style={{ marginTop: 18 }}>
       <View style={line}>
@@ -184,9 +192,7 @@ function Account(p: { remote: boolean; manage: (target: Management) => void }) {
                 />
               </If>
             </If>
-            <If when={state().web}>
-              <Tool label="打开网页" press={() => send("web")} disabled={state().busy} />
-            </If>
+
             <If when={state().web || state().connected}>
               <Tool
                 label="断开"
@@ -205,57 +211,86 @@ function Account(p: { remote: boolean; manage: (target: Management) => void }) {
       </If>
       <If when={!!pinned().length}>
         <View style={{ ...line, gap: 7, paddingLeft: 10, height: 28 }}>
-          <Glyph code="\uE734" size={13} />
+          <Glyph code={"\uE734"} size={13} />
           <Text style={{ color: tone().muted, fontSize: 12 }}>收藏</Text>
         </View>
         <Each of={pinned()}>
-          {(item) => <Nav filter={item().filter} title={item().title} count={item().count} icon="\uE8B7" />}
+          {(item) => (
+            <SourceMenu
+              title={item().title}
+              remote
+              manage={p.manage}
+              source={sourceId(item().filter)}
+              group={folderId(item().filter)}
+              collapsed={groups().find((g) => g.id === folderId(item().filter))?.collapsed}
+            >
+              <Nav filter={item().filter} title={item().title} count={item().count} icon={"\uE8B7"} />
+            </SourceMenu>
+          )}
         </Each>
         <View style={{ height: 1, marginVertical: 6, backgroundColor: tone().rule }} />
       </If>
-      <Each of={groups().filter((g) => !g.id || state().catalog.show_empty || g.items.length > 0)}>
+      <Each of={shown()}>
         {(group) => (
           <View>
             <If when={!!group().name}>
-              <View style={line}>
-                <View
-                  role="button"
-                  accessibilityLabel={(group().collapsed ? "展开" : "收起") + group().name}
-                  accessibilityState={{ expanded: !group().collapsed }}
-                  onPress={() => send("toggleFolder", [p.remote, group().id || group().name])}
-                  style={{
-                    width: 26,
-                    height: 32,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    cursor: "pointer",
-                    borderRadius: 6,
-                  }}
-                  focusVisibleStyle={focus()}
-                  hoverStyle={{ backgroundColor: tone().hover }}
-                >
-                  <Glyph code={group().collapsed ? "\uE76C" : "\uE70D"} size={12} />
+              <SourceMenu
+                title={group().name}
+                remote={p.remote}
+                manage={p.manage}
+                group={group().id}
+                collapsed={group().collapsed}
+              >
+                <View style={line}>
+                  <View
+                    role="button"
+                    accessibilityLabel={(group().collapsed ? "展开" : "收起") + group().name}
+                    accessibilityState={{ expanded: !group().collapsed }}
+                    onPress={() => send("toggleFolder", [p.remote, group().id || group().name])}
+                    style={{
+                      width: 26,
+                      height: 32,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "pointer",
+                      borderRadius: 6,
+                    }}
+                    focusVisibleStyle={focus()}
+                    hoverStyle={{ backgroundColor: tone().hover }}
+                  >
+                    <Glyph code={group().collapsed ? "\uE76C" : "\uE70D"} size={12} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Nav
+                      title={group().name}
+                      filter={group().id ? { Collection: group().id } : { Folder: [p.remote, group().name] }}
+                      icon={"\uE8B7"}
+                      count={group().unread}
+                    />
+                  </View>
                 </View>
-                <View style={{ flex: 1 }}>
-                  <Nav
-                    title={group().name}
-                    filter={group().id ? { Collection: group().id } : { Folder: [p.remote, group().name] }}
-                    icon={"\uE8B7"}
-                    count={group().unread}
-                  />
-                </View>
-              </View>
+              </SourceMenu>
             </If>
-            <Each of={group().collapsed ? [] : group().items}>
+            <Each
+              of={group().collapsed ? [] : group().items.filter((f) => !state().unreadSources || f.unread > 0)}
+            >
               {(feed) => (
-                <Nav
-                  child={!!group().name}
-                  filter={{ Feed: feed().key }}
+                <SourceMenu
                   title={feed().name}
-                  count={feed().unread}
-                  error={!!feed().error}
-                  icon={feed().error ? "\uE7BA" : "\uE8A1"}
-                />
+                  remote={p.remote}
+                  manage={p.manage}
+                  source={feed().key}
+                  group={group().id}
+                >
+                  <Nav
+                    child={!!group().name}
+                    filter={{ Feed: feed().key }}
+                    title={feed().name}
+                    count={feed().unread}
+                    error={!!feed().error}
+                    icon={feed().error ? "\uE7BA" : "\uE8A1"}
+                  />
+                </SourceMenu>
               )}
             </Each>
           </View>
@@ -286,10 +321,10 @@ export function Sidebar(p: { manage: (target: Management) => void }) {
         </Text>
         <Tool
           label="＋ 添加订阅"
-          hint="添加本地订阅"
+          hint={state().webReady || state().connected ? "添加订阅源" : "添加本地订阅"}
           compact
           icon={"\uE710"}
-          press={() => send("begin", false)}
+          press={() => send("begin", state().webReady || state().connected)}
         />
       </View>
       <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 10, paddingBottom: 18, paddingTop: 8 }}>
@@ -297,8 +332,27 @@ export function Sidebar(p: { manage: (target: Management) => void }) {
         <Nav filter="Today" title="今天" icon={"\uE787"} />
         <Nav filter="Unread" title="未读" icon={"\uE8C3"} count={unread()} />
         <Nav filter="Starred" title="星标" icon={"\uE734"} />
-        <Account remote={false} manage={p.manage} />
+        <If when={!!feeds().length}>
+          <View style={{ ...line, gap: 3, marginTop: 13, paddingHorizontal: 3 }}>
+            <Tool
+              compact
+              grow
+              label="全部订阅源"
+              selected={!state().unreadSources}
+              press={() => send("unreadSources", false)}
+            />
+            <Tool
+              compact
+              grow
+              label="仅有未读"
+              hint="仅显示未读订阅源"
+              selected={state().unreadSources}
+              press={() => send("unreadSources", true)}
+            />
+          </View>
+        </If>
         <Account remote={true} manage={p.manage} />
+        <Account remote={false} manage={p.manage} />
       </Scroll>
       <View
         style={{

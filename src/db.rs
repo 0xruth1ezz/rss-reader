@@ -59,6 +59,8 @@ impl Library {
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS pane_widths (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), sidebar INTEGER NOT NULL, stories INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS sidebar_preferences(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), unread_sources INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS collapsed_folders (
             remote INTEGER NOT NULL, folder TEXT NOT NULL, PRIMARY KEY(remote,folder));
         CREATE TABLE IF NOT EXISTS feeds (
@@ -81,6 +83,8 @@ impl Library {
         CREATE TABLE IF NOT EXISTS web_catalog(
             account_id TEXT PRIMARY KEY REFERENCES web_reader(account_id) ON DELETE CASCADE,
             data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS web_counts (
+            source TEXT PRIMARY KEY REFERENCES feeds(key) ON DELETE CASCADE, unread INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS web_members(
             folder_id TEXT NOT NULL, source TEXT NOT NULL REFERENCES feeds(key) ON DELETE CASCADE,
             PRIMARY KEY(folder_id,source));
@@ -116,6 +120,22 @@ impl Library {
         self.0.execute(
             "INSERT OR REPLACE INTO pane_widths VALUES(1,?,?)",
             params![left, middle],
+        )?;
+        Ok(())
+    }
+    pub fn unread_sources(&self) -> bool {
+        self.0
+            .query_row(
+                "SELECT unread_sources FROM sidebar_preferences WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+    pub fn save_unread_sources(&self, enabled: bool) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO sidebar_preferences VALUES(1,?)",
+            [enabled],
         )?;
         Ok(())
     }
@@ -158,17 +178,33 @@ impl Library {
     // Leave later offline edits alone, even if they raced the receipt.
     pub fn confirm_stream_read(&self, id: &str, as_of: i64) -> Result<()> {
         ensure!(as_of > 0, "无效的已读时间");
-        self.0.execute(
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("DELETE FROM web_counts WHERE source IN (SELECT source FROM web_members WHERE folder_id=?1 OR source=?1)",[id])?;
+        tx.execute(
             "UPDATE articles SET read=1 WHERE NOT dirty_read AND date<=?1
             AND feed IN (SELECT source FROM web_members WHERE folder_id=?2 OR source=?2)",
             params![as_of / 1000, id],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn receive_counts(&self, counts: &[(String, u32)]) -> Result<()> {
+        // Preserve counts already adjusted by offline changes until acknowledged.
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("DELETE FROM web_counts WHERE NOT EXISTS(SELECT 1 FROM articles WHERE feed=source AND dirty_read)",[])?;
+        for (key, count) in counts {
+            tx.prepare_cached("INSERT OR IGNORE INTO web_counts SELECT key,?2 FROM active_feeds
+                WHERE remote AND key=?1 AND NOT EXISTS(SELECT 1 FROM articles WHERE feed=?1 AND dirty_read)")?
+                .execute(params![key,count])?;
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn feeds(&self) -> Result<Vec<Feed>> {
         let mut s = self.0.prepare(
             "SELECT key,name,folder,remote,error,etag,modified,
-            (SELECT count(*) FROM displayed WHERE feed=key AND read=0),
+            coalesce((SELECT unread FROM web_counts WHERE source=key),
+                (SELECT count(*) FROM displayed WHERE feed=key AND read=0)),
             EXISTS(SELECT 1 FROM collapsed_folders c WHERE c.remote=feeds.remote AND c.folder=feeds.folder)
             FROM active_feeds AS feeds ORDER BY remote,folder COLLATE NOCASE,name COLLATE NOCASE",
         )?;
@@ -312,6 +348,17 @@ impl Library {
             ))?;
             let mut clear = tx.prepare(&format!("UPDATE web_marks SET {field}=NULL WHERE id=?"))?;
             for id in ids {
+                if !star {
+                    tx.prepare_cached(
+                        "UPDATE web_counts SET unread=max(0,unread+?1)
+                        WHERE source=(SELECT feed FROM displayed WHERE id=?2 AND read<>?3)",
+                    )?
+                    .execute(params![
+                        if value { -1 } else { 1 },
+                        id,
+                        value
+                    ])?;
+                }
                 mark.execute(params![value, id])?;
                 clear.execute([id])?;
             }
@@ -509,6 +556,7 @@ impl Library {
             tx.execute("INSERT OR IGNORE INTO web_reader VALUES (?)", [id])?;
         } else {
             tx.execute("DELETE FROM web_reader", [])?;
+            tx.execute("DELETE FROM web_counts", [])?;
             tx.execute("DELETE FROM web_members", [])?;
         }
         for f in feeds {

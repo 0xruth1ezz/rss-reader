@@ -1,5 +1,5 @@
 import { Text, View } from "nsh";
-import { Input } from "nsh/base";
+import { Input, Select } from "nsh/base";
 import { focus, font, lift, line, tone } from "./theme";
 
 export function Tool(p: {
@@ -143,5 +143,57 @@ export function SourceMark(p: { name: string; size?: number }) {
         {Array.from(p.name.trim())[0]?.toUpperCase() || "•"}
       </Text>
     </View>
+  );
+}
+
+export function FilterMenu(p: {
+  label: string;
+  value: string;
+  items: { title: string; value: string }[];
+  select: (v: string) => void;
+}) {
+  return (
+    <Select
+      accessibilityLabel={p.label}
+      items={p.items}
+      value={p.value}
+      onChange={({ value }) => {
+        if (value) p.select(value);
+      }}
+      style={{ flex: 1 }}
+      popupStyle={{
+        backgroundColor: tone().paper,
+        padding: 5,
+        borderRadius: 9,
+        borderWidth: 1,
+        borderColor: tone().rule,
+      }}
+      itemStyle={{
+        fontSize: 14,
+        color: tone().body,
+        paddingHorizontal: 9,
+        paddingVertical: 8,
+        borderRadius: 6,
+      }}
+      itemClass="hover:bg-black/10 selected:font-bold"
+      trigger={
+        <View
+          style={{
+            ...line,
+            paddingHorizontal: 10,
+            height: 36,
+            borderRadius: 8,
+            backgroundColor: tone().well,
+            cursor: "pointer",
+          }}
+          focusVisibleStyle={focus()}
+        >
+          <Text style={{ color: tone().body, fontSize: 13, flex: 1, numberOfLines: 1 }}>
+            {p.items.find((i) => i.value === p.value)?.title ?? p.label}
+          </Text>
+          <Glyph code={"\uE70D"} size={12} />
+        </View>
+      }
+    />
   );
 }

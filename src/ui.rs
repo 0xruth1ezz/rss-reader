@@ -124,7 +124,7 @@ impl Default for Store {
                         "filter":a.filter.get(),"scope":a.scope.get(),"query":a.query.get(),"busy":a.busy.get(),
                         "status":a.status.get(),"adding":a.adding.get(),"editing":a.editing.get(),
                         "write":a.write.get(),"writeError":a.write_error.get(),
-                        "destination":a.destination.get(),"catalog":a.catalog.get(),"hits":a.hits.get(),
+                        "unreadSources":a.unread_sources.get(),"catalog":a.catalog.get(),"hits":a.hits.get(),"toolResult":a.tool_result.get(),
                         "legacy":a.db().legacy_marks().unwrap_or_default(),
                         "pending":a.db().has_pending().unwrap_or_default(),
                         "draft":a.draft.get(),"folder":a.folder.get(),"remote":a.remote_add.get(),
@@ -228,18 +228,32 @@ fn dispatch(a: State, name: &str, value: Value) -> anyhow::Result<()> {
                 )
             }
         }
-        "all" => {
-            let ids = a.rows.with_untracked(|rows| {
+        "all" | "markScope" => {
+            let unread = |rows: &[crate::db::Article]| {
                 rows.iter()
                     .filter(|r| !r.read)
                     .map(|r| r.id)
                     .collect::<Vec<_>>()
-            });
+            };
+            let ids = if name == "markScope" {
+                let filter = serde_json::from_value(value)?;
+                unread(&a.db().list(&filter, "")?)
+            } else {
+                a.rows.with_untracked(|rows| unread(rows))
+            };
             if ids.is_empty() {
                 return Ok(());
             }
             let answer = nsh_base::alert_dialog()
-                .title(format!("将当前列表的 {} 篇文章标为已读？", ids.len()))
+                .title(format!(
+                    "将{}的 {} 篇文章标为已读？",
+                    if name == "all" {
+                        "当前列表"
+                    } else {
+                        "所选来源"
+                    },
+                    ids.len()
+                ))
                 .cancel("cancel", "取消")
                 .action("yes", "全部已读")
                 .show();
@@ -254,12 +268,23 @@ fn dispatch(a: State, name: &str, value: Value) -> anyhow::Result<()> {
             })
         }
         "begin" if !a.login.get_untracked() => {
-            a.begin(true);
-            a.remote_add.set(value == true && a.can_sync());
+            let (remote, folder) = if let Some(flag) = value.as_bool() {
+                (flag, String::new())
+            } else {
+                serde_json::from_value::<(bool, String)>(value)?
+            };
+            anyhow::ensure!(!remote || a.can_sync(), "请先登录 Feedly");
+            a.status.set(String::new());
+            a.editing.set(None);
+            a.draft.set(String::new());
+            a.folder.set(folder);
+            a.remote_add.set(remote);
+            a.adding.set(true);
         }
-        "cancel" => a.begin(false),
+        "cancel" => a.close_add(),
         "add" => {
             let [draft, folder] = serde_json::from_value::<[String; 2]>(value)?;
+            a.status.set(String::new());
             a.draft.set(draft);
             a.folder.set(folder);
             a.add()
@@ -281,23 +306,19 @@ fn dispatch(a: State, name: &str, value: Value) -> anyhow::Result<()> {
         }
         "opml" => a.opml(value == true),
         "manage" => a.manage(serde_json::from_value(value)?)?,
-        "webPage" => a.open_source_page(&string())?,
+        "unreadSources" => {
+            let enabled = serde_json::from_value(value)?;
+            a.db().save_unread_sources(enabled)?;
+            a.unread_sources.set(enabled);
+        }
         "feedlyOpml" => a.feedly_opml(value == true),
         "importMarks" => a.import_marks()?,
         "forget" => a.remove(None),
         "web" => a.open_web()?,
-        "hide" => {
-            if a.web_ready.get_untracked() {
-                a.login.set(false);
-                if a.destination.get_untracked().0 > 0 {
-                    a.refresh_web();
-                }
-            }
-        }
         "disconnect" => a.disconnect()?,
         "sync" => a.sync(),
         "api" if !a.busy.get_untracked() && !a.web_open() => {
-            a.begin(false);
+            a.close_add();
             a.login.set(true)
         }
         "dismiss" => a.login.set(false),

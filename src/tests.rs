@@ -440,7 +440,7 @@ fn close_to_tray_restore_and_explicit_quit() {
         )
     };
     app.press("登录 Feedly").unwrap();
-    app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+    app.wait_for("登录 Feedly 账户").unwrap();
     let original = app.screen().id("id:feedly-web").unwrap();
     for action in [tray.click, menu("打开 NetNewsWire")] {
         assert_ne!(action, 0);
@@ -448,7 +448,7 @@ fn close_to_tray_restore_and_explicit_quit() {
         assert!(!app.quit());
         assert!(!app.window_state("main").unwrap().unwrap().visible);
         click(action);
-        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
         assert!(app.window_state("main").unwrap().unwrap().visible);
         assert_eq!(app.screen().id("id:feedly-web").unwrap(), original);
     }
@@ -588,4 +588,63 @@ fn unread_keyboard_navigation_resumes_at_the_removed_story() {
     app.settle();
     assert_eq!(db.pending(false, true).unwrap(), ["1", "2"]);
     assert_eq!(db.list(&Filter::Unread, "").unwrap()[0].title, "Story 3");
+}
+
+#[test]
+fn sidebar_unread_only_is_independent_persistent_and_hides_empty_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("only.sqlite");
+    let db = Library::open(&path).unwrap();
+    let mut rows = vec![];
+    let mut feeds = vec![];
+    for (title, folder, read) in [
+        ("First", "One", false),
+        ("Second", "One", true),
+        ("Third", "Two", true),
+    ] {
+        let key = format!("feed/https://example.test/{title}");
+        feeds.push(Feed {
+            key: key.clone(),
+            name: title.into(),
+            remote: true,
+            folder: folder.into(),
+            ..Default::default()
+        });
+        rows.push((
+            key,
+            Article {
+                guid: title.into(),
+                title: format!("Story {title}"),
+                read,
+                ..Default::default()
+            },
+        ));
+    }
+    db.sync("demo", &feeds, &rows).unwrap();
+    let open = || {
+        nsh_testing::Headless::start(crate::ui::engine(&format!("database:{}", path.display())))
+            .unwrap()
+    };
+    let mut app = open();
+    app.wait_for("role:button[Second]").unwrap();
+    app.press("role:button[仅显示未读订阅源]").unwrap();
+    assert!(db.unread_sources());
+    drop(app);
+    let mut app = open();
+    app.wait_for("role:button[First]").unwrap();
+    for item in [
+        "role:button[Second]",
+        "role:button[Third]",
+        "role:button[Two]",
+    ] {
+        assert!(!app.screen().matches(item).unwrap());
+    }
+    app.wait_for("Story Second").unwrap();
+    app.press("Story First").unwrap();
+    app.wait_for("标为未读").unwrap();
+    assert!(!app.screen().matches("role:button[One]").unwrap());
+    app.press("全部订阅源").unwrap();
+    app.wait_for("role:button[Second]").unwrap();
+    app.wait_for("role:button[Two]").unwrap();
+    assert!(!db.unread_sources());
 }

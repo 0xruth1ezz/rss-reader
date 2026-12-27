@@ -1,6 +1,7 @@
 import { Clipboard, computed, effect, List, Scroll, signal, Text, View } from "nsh";
-import { Dialog, Select } from "nsh/base";
-import { Field, Glyph, SourceMark, Tool } from "./Controls";
+import { Dialog } from "nsh/base";
+import { SourceTools } from "./SourceTools";
+import { Field, Glyph, SourceMark, Tool, FilterMenu } from "./Controls";
 import { focus, line, tone, veil } from "./theme";
 import { feeds, send, state, type Management, type Operation } from "./store";
 
@@ -31,58 +32,6 @@ function Label(p: { text: string; heading?: boolean }) {
     >
       {p.text}
     </Text>
-  );
-}
-
-function FilterMenu(p: {
-  label: string;
-  value: string;
-  items: { title: string; value: string }[];
-  select: (v: string) => void;
-}) {
-  return (
-    <Select
-      accessibilityLabel={p.label}
-      items={p.items}
-      value={p.value}
-      onChange={({ value }) => {
-        if (value) p.select(value);
-      }}
-      style={{ flex: 1 }}
-      popupStyle={{
-        backgroundColor: tone().paper,
-        padding: 5,
-        borderRadius: 9,
-        borderWidth: 1,
-        borderColor: tone().rule,
-      }}
-      itemStyle={{
-        fontSize: 14,
-        color: tone().body,
-        paddingHorizontal: 9,
-        paddingVertical: 8,
-        borderRadius: 6,
-      }}
-      itemClass="hover:bg-black/10 selected:font-bold"
-      trigger={
-        <View
-          style={{
-            ...line,
-            paddingHorizontal: 10,
-            height: 36,
-            borderRadius: 8,
-            backgroundColor: tone().well,
-            cursor: "pointer",
-          }}
-          focusVisibleStyle={focus()}
-        >
-          <Text style={{ color: tone().body, fontSize: 13, flex: 1, numberOfLines: 1 }}>
-            {p.items.find((i) => i.value === p.value)?.title ?? p.label}
-          </Text>
-          <Glyph code={"\uE70D"} size={12} />
-        </View>
-      }
-    />
   );
 }
 
@@ -233,45 +182,13 @@ function Rename(p: { id: string; name: string; folder?: boolean }) {
   );
 }
 
-function WebTools(p: { go: (route: string) => void; add: () => void }) {
-  const links = [
-    ["发现来源", "discover"],
-    ["RSS Builder", "rss"],
-    ["邮件简报", "newsletters"],
-    ["关键词提醒", "alerts"],
-    ["Reddit", "reddit"],
-    ["社交媒体", "social"],
-    ["静音过滤器", "filters"],
-    ["AI Feeds", "ai"],
-    ["整理个人订阅", "organize"],
-    ["团队订阅", "team"],
-    ["网页版导入", "opml"],
-  ];
-  return (
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 24, gap: 18 }}>
-      <Label heading text="订阅与迁移" />
-      <View style={{ ...line, gap: 10, flexWrap: "wrap" }}>
-        <Tool outline label="通过 RSS 地址添加" disabled={locked()} press={p.add} />
-        <Tool outline label="导入 OPML 到 Feedly" disabled={locked()} press={() => send("feedlyOpml", true)} />
-        <Tool outline label="导出 Feedly OPML" disabled={locked()} press={() => send("feedlyOpml", false)} />
-      </View>
-      <Label heading text="在 Feedly 网页中继续" />
-      <View style={{ ...line, flexWrap: "wrap", gap: 10 }}>
-        <Each of={links}>
-          {(link) => <Tool outline label={link()[0]} disabled={locked()} press={() => p.go(link()[1])} />}
-        </Each>
-      </View>
-    </Scroll>
-  );
-}
-
 export function Sources(p: { initial: Management; close: () => void }) {
   const tab = signal<Mode>(p.initial.page ?? "feeds");
   const query = signal("");
   const selected = signal(p.initial.key ?? "");
   const checked = signal<string[]>([]);
   const folder = signal(p.initial.folder ?? "");
-  const origin = signal("");
+  const origin = signal(p.initial.origin ?? "");
   const status = signal(0);
   const sort = signal(0);
   const reverse = signal(false);
@@ -291,14 +208,9 @@ export function Sources(p: { initial: Management; close: () => void }) {
   const create = () => {
     if (newFolder().trim()) act({ op: "create", label: newFolder().trim() });
   };
+  const requested = signal(false);
   const discover = () => tab() === "discover";
   const isFolder = () => tab() === "folders";
-  const go = (route: string) => {
-    if (!locked()) {
-      p.close();
-      send("webPage", route);
-    }
-  };
   const all = computed(() => feeds().filter((f) => f.remote));
   const detail = (id: string) => state().catalog.details[id];
   const names = computed(
@@ -310,7 +222,7 @@ export function Sources(p: { initial: Management; close: () => void }) {
   );
   const label = (id: string) => names().get(id) ?? id.slice(5);
   const sources = computed(() => {
-    if (discover()) return (state().hits ?? []).map((h) => h.key);
+    if (discover()) return requested() ? (state().hits ?? []).map((h) => h.key) : [];
     const q = query().trim().toLowerCase();
     const keys = all()
       .filter((f) => {
@@ -375,14 +287,23 @@ export function Sources(p: { initial: Management; close: () => void }) {
     }
   };
   const website = () => detail(key())?.website || state().hits?.find((h) => h.key === key())?.website;
+  const searchModes = ["网站", "关键词提醒", "Reddit", "X / Twitter"];
+  const searchMode = signal(0);
   const search = () => {
-    if (query().trim().length >= 2) {
+    if (!locked() && query().trim().length >= 2) {
+      requested.set(true);
       selected.set("");
       checked.set([]);
-      act({ op: "search", query: query().trim() });
+      let q = query().trim();
+      if (searchMode() === 2 && !q.includes("://"))
+        q = "https://www.reddit.com/r/" + q.replace(/^r\//, "") + "/.rss";
+      if (searchMode() === 3 && !q.includes("://")) q = "https://twitter.com/" + q.replace(/^@/, "");
+      act(searchMode() === 1 ? { op: "keyword", query: q } : { op: "search", query: q });
     }
   };
   function switchTo(next: Mode) {
+    requested.set(false);
+    searchMode.set(0);
     tab.set(next);
     query.set("");
     checked.set([]);
@@ -445,8 +366,7 @@ export function Sources(p: { initial: Management; close: () => void }) {
           <Tool label="完成" primary press={p.close} />
         </View>
         <If when={tab() === "more"}>
-          <WebTools
-            go={go}
+          <SourceTools
             add={() => {
               p.close();
               send("begin", true);
@@ -492,6 +412,25 @@ export function Sources(p: { initial: Management; close: () => void }) {
                 </Scroll>
               </If>
               <If when={!isFolder()}>
+                <If when={discover()}>
+                  <View style={{ ...line, gap: 3, flexWrap: "wrap" }}>
+                    <Each of={searchModes}>
+                      {(m, i) => (
+                        <Tool
+                          compact
+                          label={m()}
+                          selected={i() === searchMode()}
+                          press={() => {
+                            requested.set(false);
+                            checked.set([]);
+                            searchMode.set(i());
+                            query.set("");
+                          }}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                </If>
                 <View style={{ ...line, gap: 8 }}>
                   <Field
                     value={query()}
@@ -502,7 +441,13 @@ export function Sources(p: { initial: Management; close: () => void }) {
                     submit={() => {
                       if (discover()) search();
                     }}
-                    placeholder={discover() ? "输入网站地址或关键词" : "搜索订阅源或文件夹"}
+                    placeholder={
+                      discover()
+                        ? ["输入网站地址或关键词", "输入提醒关键词", "社区名称或网址", "账号或网址"][
+                            searchMode()
+                          ]
+                        : "搜索订阅源或文件夹"
+                    }
                   />
                   <If when={discover()}>
                     <Tool
@@ -574,7 +519,11 @@ export function Sources(p: { initial: Management; close: () => void }) {
                   </View>
                 </If>
                 <If when={!sources().length}>
-                  <Label text={discover() && !state().hits ? "搜索并关注新的来源" : "没有匹配的订阅源"} />
+                  <Label
+                    text={
+                      discover() && (!requested() || !state().hits) ? "搜索并关注新的来源" : "没有匹配的订阅源"
+                    }
+                  />
                 </If>
                 <List style={{ flex: 1 }} each={sources()} keyExtractor={(id) => id} estimatedItemSize={57}>
                   {(k) => (
@@ -618,14 +567,22 @@ export function Sources(p: { initial: Management; close: () => void }) {
                     }}
                   />
                   <Tool
-                    label="Feedly 设置 ↗"
-                    disabled={locked()}
-                    press={() => go("folder:" + currentFolder()!.id)}
+                    label="整理文件夹内的来源"
+                    press={() => {
+                      const id = currentFolder()!.id;
+                      switchTo("feeds");
+                      inFolder.set(id);
+                      origin.set(id);
+                    }}
                   />
                   <Tool
-                    label="网页版整理 ↗"
+                    label="添加到此文件夹"
                     disabled={locked()}
-                    press={() => go("organize:" + currentFolder()!.id)}
+                    press={() => {
+                      const name = currentFolder()!.name;
+                      p.close();
+                      send("begin", [true, name]);
+                    }}
                   />
                   <Tool
                     label="删除文件夹"
@@ -669,8 +626,30 @@ export function Sources(p: { initial: Management; close: () => void }) {
                         }}
                       />
                     </If>
-                    <Tool compact label="相似来源 ↗" disabled={locked()} press={() => go("similar:" + key())} />
-                    <Tool compact label="打开来源 ↗" disabled={locked()} press={() => go("source:" + key())} />
+                    <Tool
+                      compact
+                      label="相似来源"
+                      disabled={locked()}
+                      press={() => {
+                        const id = key();
+                        switchTo("discover");
+                        requested.set(true);
+                        act({ op: "similar", key: id });
+                      }}
+                    />
+                    <If when={subscribed()}>
+                      <Tool
+                        compact
+                        label="查看文章"
+                        disabled={locked()}
+                        press={() => {
+                          const id = key();
+                          p.close();
+                          send("filter", { Feed: id });
+                          act({ op: "loadStream", id });
+                        }}
+                      />
+                    </If>
                   </View>
                   <If when={subscribed()}>
                     <StreamTools id={key()} />
@@ -770,13 +749,6 @@ export function Sources(p: { initial: Management; close: () => void }) {
                       disabled={locked()}
                       press={() => act({ op: "unfollow", keys: keys() })}
                     />
-                    <If when={single()}>
-                      <Tool
-                        label="网页版整理 ↗"
-                        disabled={locked()}
-                        press={() => go(from() ? "organize:" + from()!.id : "organize")}
-                      />
-                    </If>
                   </View>
                 </If>
               </If>

@@ -118,6 +118,7 @@ pub fn reader(url: &str) -> bool {
 pub enum Endpoint {
     Profile,
     Preferences,
+    Counts,
     Collections,
     Stream(String),
 }
@@ -141,6 +142,13 @@ impl Endpoint {
         match u.path() {
             "/v3/profile" => Some(Self::Profile),
             "/v3/preferences" => Some(Self::Preferences),
+            "/v3/markers/counts"
+                if !u
+                    .query_pairs()
+                    .any(|(k, _)| k == "streamId" || k == "newerThan") =>
+            {
+                Some(Self::Counts)
+            }
             "/v3/collections" => Some(Self::Collections),
             "/v3/streams/contents" => {
                 let mut ids = u.query_pairs().filter(|(k, _)| k == "streamId");
@@ -171,6 +179,8 @@ pub struct Batch {
     pub feeds: Vec<Feed>,
     #[serde(default)]
     pub catalog: Option<Catalog>,
+    #[serde(default)]
+    pub counts: Option<Vec<(String, u32)>>,
     pub entries: Vec<(String, Article)>,
     pub stream_received: bool,
 }
@@ -181,6 +191,7 @@ pub struct Collector {
     profile: Option<String>,
     folders: Option<(Option<String>, Vec<Feed>)>,
     catalog: Option<Catalog>,
+    counts: Option<Vec<(String, u32)>>,
     changed: bool,
     ordering: Ordering,
     waiting: Vec<(String, Article)>,
@@ -234,6 +245,31 @@ impl Collector {
                     self.rejected = true;
                 }
                 self.profile = Some(id);
+            }
+            Endpoint::Counts => {
+                #[derive(Deserialize)]
+                struct Count {
+                    id: String,
+                    count: u32,
+                }
+                #[derive(Deserialize)]
+                struct Response {
+                    unreadcounts: Vec<Count>,
+                }
+                let mut counts = vec![];
+                for item in serde_json::from_slice::<Response>(bytes)?.unreadcounts {
+                    if item.id.starts_with("feed/") {
+                        counts.push((item.id, item.count));
+                    } else if let Some(id) = owner(&item.id)
+                        && self
+                            .stream_owner
+                            .replace(id.to_string())
+                            .is_some_and(|prev| prev != id)
+                    {
+                        self.rejected = true;
+                    }
+                }
+                self.counts = Some(counts);
             }
             Endpoint::Preferences => {
                 self.ordering = Ordering::parse(&serde_json::from_slice(bytes)?);
@@ -314,6 +350,10 @@ impl Collector {
         Ok(Some(Batch {
             generation,
             user: user.clone(),
+            counts: self.counts.take().map(|mut items| {
+                items.retain(|(key, _)| keys.contains(key));
+                items
+            }),
             feeds: feeds.clone(),
             catalog: if std::mem::take(&mut self.changed) {
                 self.catalog.clone()
@@ -516,7 +556,7 @@ mod tests {
         app.set_viewport(size(px(1260.), px(820.))).unwrap();
         app.wait_for("登录 Feedly").unwrap();
         app.press("登录 Feedly").unwrap();
-        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
         app.native_event("id:feedly-web", "generation", json!(2))
             .unwrap();
         let node = app.screen().id("id:feedly-web").unwrap();
@@ -524,7 +564,7 @@ mod tests {
         b.generation = 1;
         app.native_event("id:feedly-web", "batch", json!(b))
             .unwrap();
-        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
         b.generation = 2;
         app.native_event("id:feedly-web", "batch", json!(b))
             .unwrap();
@@ -590,17 +630,8 @@ mod tests {
         emit("written", json!([jobs[1].ticket, 6]));
         app.wait_for("重试同步").unwrap();
         app.press("role:button[Feedly 选项]").unwrap();
-        app.press("打开网页").unwrap();
-        app.wait_for("返回阅读器").unwrap();
-        assert_eq!(app.screen().id("id:feedly-web").unwrap(), node);
-        assert!(
-            !app.screen()
-                .layout("id:feedly-web")
-                .unwrap()
-                .unwrap()
-                .hidden
-        );
-        app.press("返回阅读器").unwrap();
+        assert!(!app.screen().matches("打开网页").unwrap());
+        assert!(app.screen().layout("id:feedly-web").unwrap().is_none());
         emit("expired", Value::Null);
         app.wait_for("重新登录").unwrap();
         app.press("重新登录").unwrap();
@@ -643,7 +674,7 @@ mod tests {
         let mut app = start();
         app.wait_for("登录 Feedly").unwrap();
         app.press("登录 Feedly").unwrap();
-        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
         let name = profile(&app);
         assert!(valid_profile(&name));
         assert_eq!(Library::open(&path).unwrap().web_profile().unwrap(), None);
@@ -666,7 +697,7 @@ mod tests {
         );
         let mut app = start();
         app.wait_for("Web story").unwrap();
-        assert!(!app.screen().matches("Feedly 网页阅读 · 实验功能").unwrap());
+        assert!(!app.screen().matches("登录 Feedly 账户").unwrap());
         let hidden = app
             .screen()
             .layout_nodes()
@@ -697,17 +728,15 @@ mod tests {
         assert!(!Library::open(&path).unwrap().has_pending().unwrap());
         app.wait_for("Web story").unwrap();
         app.press("role:button[Feedly 选项]").unwrap();
-        app.press("打开网页").unwrap();
-        app.wait_for("返回阅读器").unwrap();
-        assert_eq!(profile(&app), name);
-        app.press("断开连接").unwrap();
+        assert!(app.screen().layout("id:feedly-web").unwrap().is_none());
+        app.press("断开").unwrap();
         app.wait_for("登录 Feedly").unwrap();
         drop(app);
         let mut app = start();
         app.wait_for("登录 Feedly").unwrap();
         app.wait_for("Web story").unwrap();
         app.press("登录 Feedly").unwrap();
-        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
         assert_ne!(profile(&app), name);
     }
 
@@ -716,7 +745,7 @@ mod tests {
         let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
         app.wait_for("登录 Feedly").unwrap();
         app.press("登录 Feedly").unwrap();
-        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
         let node = app.screen().id("id:feedly-web").unwrap();
         let host = app.engine().control();
         let emit = |name: &str, data: Value| {
@@ -821,7 +850,7 @@ mod tests {
         let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
         app.wait_for("登录 Feedly").unwrap();
         app.press("登录 Feedly").unwrap();
-        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
         let node = app.screen().id("id:feedly-web").unwrap();
         let host = app.engine().control();
         let emit = |name: &str, data: Value| {
@@ -905,10 +934,38 @@ mod tests {
         emit("written", json!([follow.ticket, 1]));
         app.settle();
         app.press("role:button[更多]").unwrap();
+        app.wait_for("导出 Feedly OPML").unwrap();
         app.press("role:button[邮件简报]").unwrap();
-        app.wait_for("返回阅读器").unwrap();
-        assert_eq!(app.screen().id("id:feedly-web").unwrap(), node);
-        assert!(app.screen().commands().iter().any(|(_,c)|matches!(c,nsh_core::Command::Native{name,args} if name.as_ref()=="sourcePage" && args=="newsletters")));
+        app.type_text("text:订阅源名称", "Morning news").unwrap();
+        app.press("生成地址并订阅").unwrap();
+        let job = writes(&app).pop().unwrap();
+        assert_eq!(
+            job.change,
+            Change::Manage {
+                action: Operation::Newsletter {
+                    id: "user/demo/category/news".into(),
+                    title: "Morning news".into()
+                }
+            }
+        );
+        emit(
+            "toolResult",
+            json!([job.ticket,{"kind":"mutes","id":"wrong","items":[]}]),
+        );
+        app.settle();
+        assert!(app.screen().matches("正在同步…").unwrap());
+        emit(
+            "toolResult",
+            json!([job.ticket,{"kind":"newsletter","email":"demo@example.test"}]),
+        );
+        app.wait_for("demo@example.test").unwrap();
+        app.press("role:button[添加与迁移]").unwrap();
+        assert!(app.screen().layout("id:feedly-web").unwrap().is_none());
+        app.press("批量添加 RSS").unwrap();
+        app.wait_for("添加 Feedly 订阅").unwrap();
+        assert!(!app.screen().commands().iter().any(
+            |(_, c)| matches!(c,nsh_core::Command::Native{name,..} if name.as_ref()=="sourcePage")
+        ));
     }
 
     #[test]
@@ -1008,42 +1065,26 @@ mod tests {
     }
 
     #[test]
-    fn source_routes_stay_inside_feedly_and_reject_invalid_operations() {
-        use super::super::sources::page;
-        for route in [
-            "home",
-            "https://other.test",
-            "source:javascript:bad",
-            "folder:../bad",
-            "organize:",
-        ] {
-            assert!(page(route).is_none());
-        }
-        for route in [
-            "rss",
-            "opml",
-            "filters",
-            "newsletters",
-            "social",
-            "alerts",
-            "team",
-            "reddit",
-            "ai",
-            "discover",
-            "organize",
-            "similar:feed/https://a?q=1#id",
-            "source:feed/https://a?q=1#id",
-            "folder:user/demo/category/test",
-        ] {
-            let path = page(route).unwrap();
-            assert!(reader(&path), "{path}");
-            assert!(!path.contains('#'));
-        }
-        assert!(page("organize:feed/https://example.test").is_none());
+    fn batch_validation_and_account_guardrails() {
+        use crate::feedly::sources::feed_keys;
         assert_eq!(
-            page("organize:user/demo/category/news").unwrap(),
-            "https://feedly.com/i/organize/me?feed=user%2Fdemo%2Fcategory%2Fnews"
+            feed_keys(" a.test/rss\r\n \rhttps://a.test/rss#ignore\nhttp://b.test/x\n").unwrap(),
+            ["feed/https://a.test/rss", "feed/http://b.test/x"]
         );
+        for bad in [
+            "ftp://example.test",
+            "not a URL",
+            "https://user:pass@example.test",
+            "https://",
+        ] {
+            assert!(
+                feed_keys(&format!("ok.test\n{bad}"))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("第 2 行")
+            );
+        }
+        assert!(feed_keys(" \r\n").is_err());
         let invalid = Operation::Assign {
             keys: vec!["feed/test".into()],
             from: Some("user/x/category/news".into()),
@@ -1057,5 +1098,146 @@ mod tests {
             .valid("demo")
         );
         assert!(!Operation::Unfollow { keys: vec![] }.valid("demo"));
+    }
+
+    #[test]
+    fn native_context_actions_and_multiline_feedly_dialog() {
+        let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
+        app.wait_for("登录 Feedly").unwrap();
+        app.press("登录 Feedly").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
+        let node = app.screen().id("id:feedly-web").unwrap();
+        let host = app.engine().control();
+        let emit = |name: &str, data: Value| {
+            host.dispatch_event(
+                node,
+                nsh_core::EventKind::NativeEvent,
+                nsh_core::EventPayload::Native {
+                    name: name.into(),
+                    data,
+                },
+            )
+        };
+        emit("generation", json!(2));
+        emit("batch", json!(fixture()));
+        app.wait_for("Web story").unwrap();
+
+        app.set_viewport(size(px(1150.), px(830.))).unwrap();
+        app.right_click("role:button[Journal]").unwrap();
+        app.wait_for("重命名或移动").unwrap();
+        app.press("收藏").unwrap();
+        let job = writes(&app).pop().unwrap();
+        assert_eq!(
+            job.change,
+            Change::Manage {
+                action: Operation::Favorite {
+                    id: "feed/https://example.test/rss".into(),
+                    enabled: true
+                }
+            }
+        );
+        emit("written", json!([job.ticket, 1]));
+        app.settle();
+        app.right_click("role:button[News]").unwrap();
+        app.wait_for("添加到此文件夹").unwrap();
+        app.press("添加到此文件夹").unwrap();
+        app.wait_for("id:add-dialog").unwrap();
+        app.type_text("text:输入 RSS 或 Atom 订阅源网址", "https://one.test/rss")
+            .unwrap();
+        app.press_key("enter").unwrap();
+        assert_eq!(writes(&app).len(), 1);
+        app.type_text("text:https://one.test/rss", "https://two.test/rss")
+            .unwrap();
+        app.wait_for("2 个地址").unwrap();
+        app.press("id:add-dialog >> role:button[本地]").unwrap();
+        app.wait_for("输入网站或订阅源网址").unwrap();
+        assert_eq!(app.screen().input_text("id:add-address").unwrap(), Some(""));
+        app.press("id:add-dialog >> role:button[Feedly]").unwrap();
+        app.wait_for("2 个地址").unwrap();
+        assert_eq!(
+            app.screen().input_text("id:add-address").unwrap(),
+            Some("https://one.test/rss\nhttps://two.test/rss")
+        );
+        assert_eq!(
+            app.screen()
+                .input_text("label:Feedly 文件夹（必填）")
+                .unwrap(),
+            Some("News")
+        );
+        app.press("role:button[订阅]").unwrap();
+        let batch = writes(&app).pop().unwrap();
+        assert_eq!(
+            batch.change,
+            Change::Manage {
+                action: Operation::Subscribe {
+                    label: "News".into(),
+                    keys: vec![
+                        "feed/https://one.test/rss".into(),
+                        "feed/https://two.test/rss".into()
+                    ]
+                }
+            }
+        );
+        emit("written", json!([batch.ticket, 7]));
+        app.wait_for("id:add-dialog >> text:订阅已变化或部分完成，请刷新核对后重试")
+            .unwrap();
+        assert!(app.screen().matches("2 个地址").unwrap());
+        app.press("role:button[订阅]").unwrap();
+        let retry = writes(&app).pop().unwrap();
+        assert_ne!(batch.ticket, retry.ticket);
+        emit("written", json!([retry.ticket, 1]));
+        app.settle();
+        assert!(!app.screen().matches("id:add-dialog").unwrap());
+        assert!(app.screen().layout("id:feedly-web").unwrap().is_none());
+    }
+
+    #[test]
+    fn unread_counts_are_scoped_to_subscriptions_and_adjusted_for_pending_reads() {
+        let mut c = Collector::default();
+        let key = "feed/https://example.test/rss";
+        let counts = json!({"unreadcounts":[{"id":"user/demo/category/global.all","count":12},{"id":key,"count":9},{"id":"feed/unknown","count":3}]});
+        let bytes = serde_json::to_vec(&counts).unwrap();
+        assert_eq!(
+            Endpoint::match_get(HOME, "GET", "https://api.feedly.com/v3/markers/counts"),
+            Some(Endpoint::Counts)
+        );
+        assert!(
+            Endpoint::match_get(
+                HOME,
+                "GET",
+                "https://api.feedly.com/v3/markers/counts?streamId=foo"
+            )
+            .is_none()
+        );
+        c.receive(2, Endpoint::Counts, &bytes).unwrap();
+        c.receive(2, Endpoint::Profile, PROFILE).unwrap();
+        let b = c
+            .receive(2, Endpoint::Collections, GROUPS)
+            .unwrap()
+            .unwrap();
+        let counts = b.counts.unwrap();
+        assert_eq!(counts, [(key.to_string(), 9)]);
+        let db = Library::open(std::path::Path::new(":memory:")).unwrap();
+        let profile = new_profile().unwrap();
+        db.sync_reader(&profile, b.catalog.as_ref(), &b.user, &b.feeds, &[])
+            .unwrap();
+        db.receive_counts(&counts).unwrap();
+        assert_eq!(db.feeds().unwrap()[0].unread, 9);
+        db.sync_reader(&profile, None, &b.user, &b.feeds, &fixture().entries)
+            .unwrap();
+        let id = db.list(&Filter::All, "").unwrap()[0].id;
+        db.mark(&[id], false, true).unwrap();
+        db.receive_counts(&counts).unwrap();
+        assert_eq!(db.feeds().unwrap()[0].unread, 8);
+        db.mark(&[id], false, false).unwrap();
+        assert_eq!(db.feeds().unwrap()[0].unread, 9);
+        assert!(
+            c.receive(
+                2,
+                Endpoint::Counts,
+                br#"{"unreadcounts":[{"id":"user/other/category/global.all","count":5}]}"#
+            )
+            .is_err()
+        );
     }
 }
