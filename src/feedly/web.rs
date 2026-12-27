@@ -634,6 +634,7 @@ mod tests {
         assert!(app.screen().layout("id:feedly-web").unwrap().is_none());
         emit("expired", Value::Null);
         app.wait_for("重新登录").unwrap();
+        assert!(!app.screen().matches("role:menuitem[断开]").unwrap());
         app.press("重新登录").unwrap();
         app.press("重新载入").unwrap();
         app.native_event("id:feedly-web", "generation", json!(3))
@@ -646,6 +647,7 @@ mod tests {
             .unwrap();
         app.wait_for("Updated in background").unwrap();
         app.press("Updated in background").unwrap();
+        app.press("role:button[Feedly 选项]").unwrap();
         app.press("断开").unwrap();
         app.wait_for("登录 Feedly").unwrap();
         app.wait_for("★ 已星标").unwrap();
@@ -846,6 +848,42 @@ mod tests {
     }
 
     #[test]
+    fn feedly_options_pop_over_the_sidebar_without_moving_feeds() {
+        let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
+        app.set_viewport(size(px(980.), px(580.))).unwrap();
+        app.wait_for("登录 Feedly").unwrap();
+        app.press("登录 Feedly").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
+        app.native_event("id:feedly-web", "generation", json!(2))
+            .unwrap();
+        app.native_event("id:feedly-web", "batch", json!(fixture()))
+            .unwrap();
+        app.wait_for("Web story").unwrap();
+
+        let button = "role:button[Feedly 选项]";
+        let item = "role:menuitem[添加 Feedly 订阅]";
+        let row = "id:sidebar >> role:button[Journal]";
+        let before = app.screen().layout(row).unwrap().unwrap().bounds;
+        assert!(!app.screen().matches(item).unwrap());
+        app.press(button).unwrap();
+        app.wait_for(item).unwrap();
+        assert_eq!(app.screen().layout(row).unwrap().unwrap().bounds, before);
+        app.press_key("escape").unwrap();
+        assert!(!app.screen().matches(item).unwrap());
+
+        app.press(button).unwrap();
+        app.wait_for(item).unwrap();
+        app.press("role:button[全部文章]").unwrap();
+        assert!(!app.screen().matches(item).unwrap());
+
+        app.press(button).unwrap();
+        app.press(item).unwrap();
+        app.wait_for("id:add-dialog").unwrap();
+        assert!(!app.screen().matches(item).unwrap());
+        assert!(app.screen().layout("id:feedly-web").unwrap().is_none());
+    }
+
+    #[test]
     fn source_manager_dispatches_typed_jobs_and_returns_to_the_same_webview() {
         let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
         app.wait_for("登录 Feedly").unwrap();
@@ -868,7 +906,7 @@ mod tests {
         app.wait_for("Web story").unwrap();
         app.press("role:button[Feedly 选项]").unwrap();
 
-        app.press("id:sidebar >> role:button[管理订阅源]").unwrap();
+        app.press("role:menuitem[管理订阅源]").unwrap();
         app.wait_for("我的订阅").unwrap();
         app.press("role:button[重新整理]").unwrap();
         app.wait_for("应用到所选来源").unwrap();

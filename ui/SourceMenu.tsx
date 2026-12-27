@@ -1,7 +1,8 @@
-import { type JSX, Text, View } from "nsh";
-import { ContextMenu, MenuItem, MenuSeparator } from "nsh/base";
+import { computed, effect, type JSX, signal, Text, View } from "nsh";
+import { ContextMenu, Menu, MenuItem, MenuSeparator } from "nsh/base";
 import { send, state, type Filter, type Management } from "./store";
-import { line, tone } from "./theme";
+import { Glyph } from "./Controls";
+import { focus, line, tone } from "./theme";
 
 function Item(p: { label: string; run: () => void; disabled?: boolean; danger?: boolean }) {
   return (
@@ -15,6 +16,78 @@ function Item(p: { label: string; run: () => void; disabled?: boolean; danger?: 
     >
       <Text style={{ fontSize: 14, color: p.danger ? tone().error : tone().body }}>{p.label}</Text>
     </MenuItem>
+  );
+}
+
+const menuStyle = () => ({
+  width: 202,
+  padding: 5,
+  borderWidth: 1,
+  borderColor: tone().rule,
+  borderRadius: 10,
+  backgroundColor: tone().paper,
+});
+
+export function FeedlyMenu(p: { manage: (target: Management) => void }) {
+  const locked = () => state().busy || !!state().write;
+  const open = signal(false);
+  const connected = computed(() => state().webReady || state().connected);
+  // A session change can replace an item under the pointer with "Disconnect".
+  effect(() => {
+    connected();
+    open.set(false);
+  });
+  return (
+    <Menu
+      open={open()}
+      onOpenChange={({ open: next }) => open.set(next)}
+      presentation="popover"
+      align="end"
+      offset={4}
+      margin={8}
+      popupStyle={menuStyle()}
+      trigger={
+        <View
+          role="button"
+          accessibilityLabel="Feedly 选项"
+          hitSlop={3}
+          focusVisibleStyle={focus()}
+          hoverStyle={{ backgroundColor: tone().hover }}
+          activeStyle={{ backgroundColor: tone().pressed }}
+          style={{
+            ...line,
+            justifyContent: "center",
+            width: 32,
+            height: 36,
+            borderRadius: 8,
+            backgroundColor: open() ? tone().select : undefined,
+            cursor: "pointer",
+          }}
+        >
+          <Glyph code={"\uE712"} size={17} />
+        </View>
+      }
+    >
+      <If when={state().webReady}>
+        <Item label="管理订阅源" run={() => p.manage({})} />
+        <Item label="发现订阅源" run={() => p.manage({ page: "discover" })} />
+      </If>
+      <If when={connected()}>
+        <Item label="添加 Feedly 订阅" disabled={locked()} run={() => send("begin", true)} />
+        <MenuSeparator style={{ height: 1, marginVertical: 4, backgroundColor: tone().rule }} />
+        <Item label="同步 Feedly" disabled={locked()} run={() => send("sync")} />
+        <If when={state().legacy}>
+          <Item label="同步旧标记" disabled={locked()} run={() => send("importMarks")} />
+        </If>
+        <MenuSeparator style={{ height: 1, marginVertical: 4, backgroundColor: tone().rule }} />
+      </If>
+      <If when={state().web || state().connected}>
+        <Item label="断开" disabled={state().busy} run={() => send("disconnect")} />
+      </If>
+      <If when={state().cached}>
+        <Item label="清除 Feedly 缓存" danger disabled={state().busy} run={() => send("forget")} />
+      </If>
+    </Menu>
   );
 }
 
@@ -37,18 +110,7 @@ export function SourceMenu(p: {
     p.source ? { Feed: p.source } : p.group ? { Collection: p.group } : { Folder: [p.remote, p.title] };
   const toggle = () => send("toggleFolder", [p.remote, p.group || p.title]);
   return (
-    <ContextMenu
-      margin={8}
-      trigger={<View>{p.children}</View>}
-      popupStyle={{
-        width: 202,
-        padding: 5,
-        borderWidth: 1,
-        borderColor: tone().rule,
-        borderRadius: 10,
-        backgroundColor: tone().paper,
-      }}
-    >
+    <ContextMenu margin={8} trigger={<View>{p.children}</View>} popupStyle={menuStyle()}>
       <Item label={folder() ? "查看文件夹" : "查看文章"} run={() => send("filter", filter())} />
       <If when={folder()}>
         <Item label={p.collapsed ? "展开文件夹" : "收起文件夹"} run={toggle} />

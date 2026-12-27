@@ -1,7 +1,7 @@
-import { computed, Image, Scroll, signal, Text, View } from "nsh";
+import { computed, Image, Scroll, Text, View } from "nsh";
 import { feeds, logo, send, state, type Filter, type Management } from "./store";
 import { bar, focus, font, lift, line, tone } from "./theme";
-import { SourceMenu } from "./SourceMenu";
+import { FeedlyMenu, SourceMenu } from "./SourceMenu";
 import { Glyph, SourceMark, Tool } from "./Controls";
 
 function Nav(p: {
@@ -67,7 +67,6 @@ function Nav(p: {
 const sourceId = (f: Filter) => (typeof f === "object" && "Feed" in f ? f.Feed : undefined);
 const folderId = (f: Filter) => (typeof f === "object" && "Collection" in f ? f.Collection : undefined);
 function Account(p: { remote: boolean; manage: (target: Management) => void }) {
-  const options = signal(false);
   const groups = computed(() => {
     if (p.remote && state().catalog.groups.length) {
       const byKey = new Map(
@@ -129,13 +128,7 @@ function Account(p: { remote: boolean; manage: (target: Management) => void }) {
           />
         </View>
         <If when={p.remote && (state().web || state().connected || state().cached)}>
-          <Tool
-            label="Feedly 选项"
-            icon={"\uE712"}
-            compact
-            selected={options()}
-            press={() => options.update((v) => !v)}
-          />
+          <FeedlyMenu manage={p.manage} />
         </If>
       </View>
       <If when={p.remote}>
@@ -155,57 +148,6 @@ function Account(p: { remote: boolean; manage: (target: Management) => void }) {
               />
               <Tool label="API 登录" compact press={() => send("api")} disabled={state().busy} />
             </View>
-          </If>
-          <If when={options()}>
-            <If when={state().webReady}>
-              <Tool
-                label="管理订阅源"
-                selected
-                press={() => {
-                  options.set(false);
-                  p.manage({});
-                }}
-              />
-              <Tool
-                label="发现订阅源"
-                press={() => {
-                  options.set(false);
-                  p.manage({ page: "discover" });
-                }}
-              />
-            </If>
-            <If when={state().webReady || state().connected}>
-              <Tool
-                label="添加 Feedly 订阅"
-                press={() => {
-                  options.set(false);
-                  send("begin", true);
-                }}
-                disabled={state().busy || !!state().write}
-              />
-              <Tool label="同步 Feedly" press={() => send("sync")} disabled={state().busy || !!state().write} />
-              <If when={state().legacy}>
-                <Tool
-                  label="同步旧标记"
-                  press={() => send("importMarks")}
-                  disabled={state().busy || !!state().write}
-                />
-              </If>
-            </If>
-
-            <If when={state().web || state().connected}>
-              <Tool
-                label="断开"
-                press={() => {
-                  options.set(false);
-                  send("disconnect");
-                }}
-                disabled={state().busy}
-              />
-            </If>
-            <If when={state().cached}>
-              <Tool label="清除 Feedly 缓存" press={() => send("forget")} disabled={state().busy} />
-            </If>
           </If>
         </View>
       </If>
