@@ -1,6 +1,6 @@
 import { computed, effect, keymap, List, type ListRef, Scroll, type ScrollRef, signal, Text, View } from "nsh";
 import { TextView } from "nsh/base";
-import { article, feeds, rows, send, state, type Summary } from "./store";
+import { article, feeds, rows, send, state, type ReadScope, type Summary } from "./store";
 import { bar, focus, font, lift, line, tone } from "./theme";
 import { Field, SourceMark, Tool } from "./Controls";
 
@@ -91,14 +91,66 @@ function Story(p: { item: Summary }) {
   );
 }
 
+function ScopePicker() {
+  const choices: [ReadScope, string][] = [
+    ["All", "全部"],
+    ["Unread", "仅未读"],
+    ["Read", "已读"],
+  ];
+  return (
+    <View style={{ ...line, padding: 3, gap: 2, backgroundColor: tone().pressed, borderRadius: 9 }}>
+      <Each of={choices}>
+        {(choice) => (
+          <View
+            role="button"
+            accessibilityLabel={choice()[1]}
+            accessibilityState={{ selected: state().scope === choice()[0] }}
+            onPress={() => send("scope", choice()[0])}
+            focusVisibleStyle={focus()}
+            hoverStyle={{ backgroundColor: tone().hover }}
+            style={{
+              flex: 1,
+              height: 27,
+              borderRadius: 6,
+              cursor: "pointer",
+              alignItems: "center",
+              justifyContent: "center",
+              ...(state().scope === choice()[0] ? { backgroundColor: tone().segment, ...lift(3) } : {}),
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 13,
+                fontWeight: state().scope === choice()[0] ? "600" : "400",
+                color: state().scope === choice()[0] ? tone().ink : tone().body,
+              }}
+            >
+              {choice()[1]}
+            </Text>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
 export function Stories() {
   let list!: ListRef;
   const feed = computed(currentFeed);
   const unread = computed(() => rows().some((r) => !r.read));
   const go = (step: number) => {
     if (state().login) return;
-    const i = rows().findIndex((row) => row.id === article()?.id);
-    const index = i < 0 ? 0 : Math.max(0, i + step);
+    const current = article();
+    const i = rows().findIndex((row) => row.id === current?.id);
+    let index = i < 0 ? 0 : Math.max(0, i + step);
+    if (current && i < 0) {
+      // Opening a story removes it from Unread. Keep navigating from its
+      // position in the same (date, id) order as the database.
+      const next = rows().findIndex(
+        (r) => r.time < current.time || (r.time === current.time && r.id < current.id),
+      );
+      index = (next < 0 ? rows().length : next) + (step < 0 ? -1 : 0);
+    }
     if (rows()[index]) {
       send("select", rows()[index].id);
       list.scrollToIndex({ index, viewPosition: 0.5, animated: false });
@@ -106,7 +158,7 @@ export function Stories() {
   };
   keymap.bind("alt+up", () => go(-1));
   keymap.bind("alt+down", () => go(1));
-  const selection = computed(() => JSON.stringify([state().filter, state().query]));
+  const selection = computed(() => JSON.stringify([state().filter, state().scope, state().query]));
   effect(() => {
     selection();
     list?.scrollToOffset({ offset: 0, animated: false });
@@ -124,7 +176,7 @@ export function Stories() {
         </View>
         <Tool label="刷新" compact icon={"\uE72C"} disabled={state().busy} press={() => send("refresh")} />
       </View>
-      <View style={{ paddingHorizontal: 20, paddingTop: 6, paddingBottom: 12, gap: 6 }}>
+      <View style={{ paddingHorizontal: 14, paddingTop: 4, paddingBottom: 10, gap: 9 }}>
         <View style={{ ...line, gap: 6 }}>
           <View style={{ flex: 1, gap: 2 }}>
             <Text
@@ -139,21 +191,21 @@ export function Stories() {
             >
               {heading()}
             </Text>
-            <Text style={{ fontSize: 12, color: tone().muted }}>{rows().length + " 篇文章"}</Text>
           </View>
           <Tool label="全部已读" compact press={() => send("all")} disabled={!unread()} />
         </View>
+        <ScopePicker />
         <If when={!!feed() && !feed()?.remote}>
           <View style={{ ...line, gap: 6 }}>
             <Tool compact label="编辑" press={() => send("edit", feed()!.key)} />
             <Tool compact label="取消订阅" press={() => send("remove", feed()!.key)} disabled={state().busy} />
           </View>
         </If>
-        <If when={feed()?.remote && state().connected}>
+        <If when={feed()?.remote && (state().connected || state().webReady)}>
           <Tool
             label="从 Feedly 文件夹移除"
             press={() => send("remove", feed()!.key)}
-            disabled={state().busy}
+            disabled={state().busy || !!state().write}
           />
         </If>
         <If when={!!feed()?.error}>

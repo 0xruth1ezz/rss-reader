@@ -1,4 +1,4 @@
-//! One-way, opt-in reader. Only the official Feedly page performs networking.
+//! Opt-in web reader. Only the official Feedly page performs networking.
 //! Do not expose a generic fetch or JavaScript bridge to either side.
 use super::{Article, Feed, parse_article, parse_collections};
 use anyhow::{Context, Result, ensure};
@@ -6,6 +6,66 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use url::Url;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Change {
+    Mark {
+        star: bool,
+        value: bool,
+        ids: Vec<String>,
+    },
+    Subscription {
+        add: bool,
+        folder: String,
+        key: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Write {
+    pub ticket: u64,
+    pub generation: u64,
+    pub user: String,
+    pub change: Change,
+}
+
+impl Write {
+    pub fn valid(&self) -> bool {
+        if !user_id(&self.user) || self.ticket == 0 {
+            return false;
+        }
+        match &self.change {
+            Change::Mark { ids, .. } => {
+                !ids.is_empty()
+                    && ids.len() <= 100
+                    && ids.iter().all(|id| {
+                        !matches!(id.as_str(), "" | "." | "..")
+                            && id.len() <= 1024
+                            && !id.contains(',')
+                    })
+            }
+            Change::Subscription { folder, key, .. } => {
+                !folder.trim().is_empty()
+                    && folder.len() <= 512
+                    && key
+                        .strip_prefix("feed/")
+                        .is_some_and(|url| crate::local::web_url(url).is_ok())
+            }
+        }
+    }
+    #[cfg(any(windows, test))]
+    pub fn script(&self) -> Result<String> {
+        ensure!(self.valid(), "无效的 Feedly 操作");
+        // The only dynamic argument is a serialized, typed change.
+        Ok(format!(
+            "({})({})",
+            include_str!("write.js"),
+            serde_json::to_string(self)?
+        ))
+    }
+}
 
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const HOME: &str = "https://feedly.com/i/my/me";
@@ -360,41 +420,66 @@ mod tests {
     }
 
     #[test]
-    fn web_marks_are_local_even_across_restarts_and_api_reconnects() {
+    fn web_marks_survive_restarts_and_only_matching_acknowledgements_clear_them() {
         let b = fixture();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("web.sqlite");
         let db = Library::open(&file).unwrap();
-        db.sync(&b.user, &b.feeds, &b.entries).unwrap();
+        db.sync_web(&b.user, &b.feeds, &b.entries).unwrap();
         let id = db.list(&Filter::Unread, "").unwrap()[0].id;
         db.mark(&[id], false, true).unwrap();
-        db.sync_web(&b.user, &b.feeds, &b.entries).unwrap();
-        db.mark(&[id], false, false).unwrap();
         db.mark(&[id], true, true).unwrap();
-        db.sync_web(&b.user, &b.feeds, &b.entries).unwrap();
         drop(db);
         let db = Library::open(&file).unwrap();
-        assert_eq!(db.feeds().unwrap()[0].unread, 1);
-        assert_eq!(db.list(&Filter::Starred, "").unwrap().len(), 1);
-        assert!(db.article(id).unwrap().star);
-        assert!(db.pending(true, true).unwrap().is_empty());
-        assert!(db.pending(false, false).unwrap().is_empty());
+        db.sync_web(&b.user, &b.feeds, &b.entries).unwrap();
         assert_eq!(db.pending(false, true).unwrap(), ["one"]);
+        assert_eq!(db.pending(true, true).unwrap(), ["one"]);
+        db.mark(&[id], false, false).unwrap();
+        db.ack(false, true, &["one".into()]).unwrap();
+        assert_eq!(db.pending(false, false).unwrap(), ["one"]);
         assert!(db.sync_web("other", &b.feeds, &b.entries).is_err());
         db.sync(&b.user, &b.feeds, &b.entries).unwrap();
-        assert!(!db.article(id).unwrap().star);
-        assert!(db.article(id).unwrap().read);
-        assert!(db.pending(true, true).unwrap().is_empty());
-        db.sync_web(&b.user, &b.feeds, &b.entries).unwrap();
         assert!(db.article(id).unwrap().star);
+        db.ack(false, false, &["one".into()]).unwrap();
+        db.ack(true, true, &["one".into()]).unwrap();
+        assert!(!db.has_pending().unwrap());
+        db.sync_web(&b.user, &b.feeds, &b.entries).unwrap();
+        assert!(!db.article(id).unwrap().star);
+    }
+
+    #[test]
+    fn private_marks_need_explicit_import_or_a_new_action() {
+        let b = fixture();
+        let db = Library::open(std::path::Path::new(":memory:")).unwrap();
+        db.sync_web(&b.user, &b.feeds, &b.entries).unwrap();
+        let id = db.list(&Filter::All, "").unwrap()[0].id;
+        db.0.execute("INSERT INTO web_marks VALUES (?,1,1)", [id])
+            .unwrap();
+        db.sync_web(&b.user, &b.feeds, &b.entries).unwrap();
+        assert!(db.article(id).unwrap().read && !db.has_pending().unwrap());
+        db.mark(&[id], false, false).unwrap();
+        assert_eq!(db.pending(false, false).unwrap(), ["one"]);
+        assert!(db.pending(true, true).unwrap().is_empty());
+        assert!(db.legacy_marks().unwrap());
+        db.import_marks().unwrap();
+        assert!(!db.legacy_marks().unwrap());
+        assert_eq!(db.pending(true, true).unwrap(), ["one"]);
+        assert_eq!(db.pending(false, false).unwrap(), ["one"]);
         db.forget().unwrap();
-        assert!(db.feeds().unwrap().is_empty());
-        assert_eq!(
-            db.0.query_row("SELECT count(*) FROM web_marks", [], |row| row
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
+        assert!(!db.has_pending().unwrap());
+    }
+
+    fn writes(app: &nsh_testing::Headless) -> Vec<Write> {
+        app.screen()
+            .commands()
+            .iter()
+            .filter_map(|(_, cmd)| match cmd {
+                nsh_core::Command::Native { name, args } if name.as_ref() == "write" => {
+                    Some(serde_json::from_value(args.clone()).unwrap())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -415,7 +500,7 @@ mod tests {
         b.generation = 2;
         app.native_event("id:feedly-web", "batch", json!(b))
             .unwrap();
-        app.wait_for("网页阅读 · 标记仅本机").unwrap();
+        app.wait_for("Web story").unwrap();
         assert!(app.screen().layout("id:feedly-web").unwrap().is_none());
         b.entries[0].1.title = "Updated in background".into();
         // The headless selector only sees visible nodes. Dispatch to the original
@@ -437,6 +522,46 @@ mod tests {
         app.wait_for("标为未读").unwrap();
         app.press("☆ 星标").unwrap();
         app.wait_for("★ 已星标").unwrap();
+        let jobs = writes(&app);
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!(
+            job.change,
+            Change::Mark {
+                star: false,
+                value: true,
+                ids: vec!["one".into()]
+            }
+        );
+        assert!(job.script().unwrap().contains("markAsRead"));
+        app.wait_until(
+            "poll the same WebView job",
+            std::time::Duration::from_secs(2),
+            |screen| {
+                screen.commands().iter().any(|(_, cmd)| {
+                    matches!(cmd,nsh_core::Command::Native{name,args}
+                if name.as_ref()=="poll" && args["ticket"]==job.ticket)
+                })
+            },
+        )
+        .unwrap();
+        emit("written", json!([job.ticket + 1, 1]));
+        app.settle();
+        assert_eq!(writes(&app).len(), 1);
+        emit("written", json!([job.ticket, 1]));
+        app.settle();
+        let jobs = writes(&app);
+        assert_eq!(
+            jobs[1].change,
+            Change::Mark {
+                star: true,
+                value: true,
+                ids: vec!["one".into()]
+            }
+        );
+        emit("written", json!([jobs[1].ticket, 6]));
+        app.wait_for("重试同步").unwrap();
+        app.press("role:button[Feedly 选项]").unwrap();
         app.press("打开网页").unwrap();
         app.wait_for("返回阅读器").unwrap();
         assert_eq!(app.screen().id("id:feedly-web").unwrap(), node);
@@ -449,19 +574,18 @@ mod tests {
         );
         app.press("返回阅读器").unwrap();
         emit("expired", Value::Null);
-        app.wait_for("网页需要登录").unwrap();
-        app.press("打开网页").unwrap();
+        app.wait_for("重新登录").unwrap();
+        app.press("重新登录").unwrap();
         app.press("重新载入").unwrap();
         app.native_event("id:feedly-web", "generation", json!(3))
             .unwrap();
         app.native_event("id:feedly-web", "need-folders", json!(3))
             .unwrap();
-        app.wait_for("已确认账户，正在等网页载入订阅列表。")
-            .unwrap();
+        app.wait_for("正在载入订阅…").unwrap();
         b.generation = 3;
         app.native_event("id:feedly-web", "batch", json!(b))
             .unwrap();
-        app.wait_for("网页阅读 · 标记仅本机").unwrap();
+        app.wait_for("Updated in background").unwrap();
         app.press("Updated in background").unwrap();
         app.press("断开").unwrap();
         app.wait_for("登录 Feedly").unwrap();
@@ -499,7 +623,10 @@ mod tests {
             .unwrap();
         app.native_event("id:feedly-web", "batch", json!(fixture()))
             .unwrap();
-        app.wait_for("网页阅读 · 标记仅本机").unwrap();
+        app.wait_for("Web story").unwrap();
+        app.press("Web story").unwrap();
+        app.wait_for("标为未读").unwrap();
+        assert_eq!(writes(&app).len(), 1);
         drop(app);
         assert_eq!(
             Library::open(&path)
@@ -510,7 +637,7 @@ mod tests {
             Some(&name)
         );
         let mut app = start();
-        app.wait_for("正在恢复登录…").unwrap();
+        app.wait_for("Web story").unwrap();
         assert!(!app.screen().matches("Feedly 网页阅读 · 实验功能").unwrap());
         let hidden = app
             .screen()
@@ -530,9 +657,18 @@ mod tests {
                 },
             )
         };
+        assert!(writes(&app).is_empty());
         emit("generation", json!(2));
         emit("batch", json!(fixture()));
-        app.wait_for("网页阅读 · 标记仅本机").unwrap();
+        app.settle();
+        let jobs = writes(&app);
+        assert_eq!(jobs.len(), 1);
+        assert!(Library::open(&path).unwrap().has_pending().unwrap());
+        emit("written", json!([jobs[0].ticket, 1]));
+        app.settle();
+        assert!(!Library::open(&path).unwrap().has_pending().unwrap());
+        app.wait_for("Web story").unwrap();
+        app.press("role:button[Feedly 选项]").unwrap();
         app.press("打开网页").unwrap();
         app.wait_for("返回阅读器").unwrap();
         assert_eq!(profile(&app), name);
@@ -545,6 +681,79 @@ mod tests {
         app.press("登录 Feedly").unwrap();
         app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
         assert_ne!(profile(&app), name);
+    }
+
+    #[test]
+    fn web_subscription_changes_wait_for_confirmation() {
+        let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
+        app.wait_for("登录 Feedly").unwrap();
+        app.press("登录 Feedly").unwrap();
+        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        let node = app.screen().id("id:feedly-web").unwrap();
+        let host = app.engine().control();
+        let emit = |name: &str, data: Value| {
+            host.dispatch_event(
+                node,
+                nsh_core::EventKind::NativeEvent,
+                nsh_core::EventPayload::Native {
+                    name: name.into(),
+                    data,
+                },
+            )
+        };
+        emit("generation", json!(2));
+        emit("batch", json!(fixture()));
+        app.wait_for("Web story").unwrap();
+        app.press("role:button[Feedly 选项]").unwrap();
+        app.press("添加 Feedly 订阅").unwrap();
+        app.wait_for("添加 Feedly 订阅").unwrap();
+        app.type_text(
+            "text:输入 RSS 或 Atom 订阅源网址",
+            "https://example.test/new",
+        )
+        .unwrap();
+        app.type_text("text:Feedly 文件夹（必填）", "News").unwrap();
+        app.press("role:button[订阅]").unwrap();
+        let add = writes(&app).pop().unwrap();
+        assert_eq!(
+            add.change,
+            Change::Subscription {
+                add: true,
+                key: "feed/https://example.test/new".into(),
+                folder: "News".into()
+            }
+        );
+        emit("written", json!([add.ticket, 1]));
+        app.settle();
+        emit("generation", json!(3));
+        let mut batch = fixture();
+        batch.generation = 3;
+        emit("batch", json!(batch));
+        app.settle();
+        app.press("role:button[Journal]").unwrap();
+        app.on_dialog(|_| nsh_testing::DialogAnswer::Press("移除".into()));
+        app.press("从 Feedly 文件夹移除").unwrap();
+        app.settle();
+        let remove = writes(&app).pop().unwrap();
+        assert_eq!(
+            remove.change,
+            Change::Subscription {
+                add: false,
+                key: batch.feeds[0].key.clone(),
+                folder: "News".into()
+            }
+        );
+        assert!(app.screen().matches("Web story").unwrap());
+        emit("written", json!([remove.ticket, 2]));
+        app.wait_for("刷新核对").unwrap();
+        assert!(app.screen().matches("Web story").unwrap());
+        app.press("从 Feedly 文件夹移除").unwrap();
+        app.settle();
+        let retry = writes(&app).pop().unwrap();
+        assert_ne!(retry.ticket, remove.ticket);
+        emit("written", json!([retry.ticket, 1]));
+        app.wait_for("暂无文章").unwrap();
+        assert!(!app.screen().matches("role:button[Journal]").unwrap());
     }
 
     #[test]

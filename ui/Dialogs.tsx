@@ -1,4 +1,14 @@
-import { computed, effect, untracked, nativeComponent, type NativeComponentRef, signal, Text, View } from "nsh";
+import {
+  cleanup,
+  computed,
+  effect,
+  untracked,
+  nativeComponent,
+  type NativeComponentRef,
+  signal,
+  Text,
+  View,
+} from "nsh";
 import { Dialog } from "nsh/base";
 import { send, state } from "./store";
 import { bar, line, tone, veil } from "./theme";
@@ -14,8 +24,9 @@ export function AddBar() {
     draft.set(initial.draft);
     folder.set(initial.folder);
   });
+  const saving = () => state().busy || state().write?.change.kind === "subscription";
   const submit = () => {
-    if (!state().busy) send("add", [draft(), folder()]);
+    if (!saving()) send("add", [draft(), folder()]);
   };
   return (
     <View style={{ ...bar(), backgroundColor: tone().paper }}>
@@ -38,8 +49,8 @@ export function AddBar() {
           placeholder={state().remote ? "Feedly 文件夹（必填）" : "文件夹（可选）"}
         />
       </View>
-      <Tool label={state().editing ? "保存" : "订阅"} primary disabled={state().busy} press={submit} />
-      <Tool label="取消" press={() => send("cancel")} />
+      <Tool label={state().editing ? "保存" : "订阅"} primary disabled={saving()} press={submit} />
+      <Tool label="取消" disabled={saving()} press={() => send("cancel")} />
     </View>
   );
 }
@@ -158,6 +169,7 @@ type WebEvents = {
   expired: null;
   batch: unknown;
   unavailable: number;
+  written: [number, number];
 };
 const Web = nativeComponent<{ profile: string }, WebEvents>("reader/FeedlyWeb", {
   props: ["profile"],
@@ -170,6 +182,7 @@ const Web = nativeComponent<{ profile: string }, WebEvents>("reader/FeedlyWeb", 
     "expired",
     "batch",
     "unavailable",
+    "written",
   ],
 });
 
@@ -184,6 +197,14 @@ export function WebDialog() {
       last = step;
       web.command("all", user);
     }
+  });
+  const ticket = computed(() => state().write?.ticket);
+  effect(() => {
+    if (!ticket()) return;
+    const job = untracked(state).write;
+    web.command("write", job);
+    const timer = setInterval(() => web.command("poll", job), 450);
+    cleanup(() => clearInterval(timer));
   });
   const notify = (key: keyof WebEvents) => (data: unknown) => send("webEvent", [key, data]);
   return (
@@ -224,11 +245,10 @@ export function WebDialog() {
           onExpired={notify("expired")}
           onBatch={notify("batch")}
           onUnavailable={notify("unavailable")}
+          onWritten={notify("written")}
         />
         <Text style={{ fontSize: 14, color: tone().accent, numberOfLines: 2 }}>{state().notice}</Text>
-        <Text style={{ fontSize: 13, color: tone().muted }}>
-          此设备会保留网页登录，重启后自动恢复。「断开连接」可退出本机登录。已读和星标仅保存在本机。
-        </Text>
+        <Text style={{ fontSize: 13, color: tone().muted }}>登录后将同步已读、星标与订阅。</Text>
       </View>
     </View>
   );

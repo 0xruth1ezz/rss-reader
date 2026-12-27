@@ -150,6 +150,16 @@ impl NativeComponent for Login {
         if self.0.reader.is_none() {
             return;
         }
+        if name == "write" || name == "poll" {
+            if let Ok(job) = serde_json::from_value::<web::Write>(arg.clone())
+                && self.0.write_reader(&job, name == "poll").is_err()
+            {
+                self.0
+                    .cx
+                    .emit("written", serde_json::json!([job.ticket, 4]));
+            }
+            return;
+        }
         let target = match name {
             "all" => arg.as_str().and_then(web::all_page),
             "home" => Some(web::HOME.to_owned()),

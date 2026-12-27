@@ -10,6 +10,8 @@ pub struct Feed {
     pub folder: String,
     pub remote: bool,
     pub unread: usize,
+    #[serde(default)]
+    pub collapsed: bool,
     pub error: String,
     pub etag: String,
     pub modified: String,
@@ -39,6 +41,14 @@ pub enum Filter {
     Folder(bool, String),
     Feed(String),
 }
+#[derive(Copy, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ReadScope {
+    #[default]
+    All,
+    Unread,
+    Read,
+}
+
 pub struct Library(pub Connection);
 
 impl Library {
@@ -48,6 +58,8 @@ impl Library {
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS pane_widths (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), sidebar INTEGER NOT NULL, stories INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS collapsed_folders (
+            remote INTEGER NOT NULL, folder TEXT NOT NULL, PRIMARY KEY(remote,folder));
         CREATE TABLE IF NOT EXISTS feeds (
             key TEXT PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL, remote INTEGER NOT NULL,
             error TEXT DEFAULT '', etag TEXT DEFAULT '', modified TEXT DEFAULT '');
@@ -58,6 +70,8 @@ impl Library {
             UNIQUE(feed,guid));
         CREATE INDEX IF NOT EXISTS unread_counts ON articles(feed,read);
         CREATE INDEX IF NOT EXISTS by_date ON articles(date DESC);
+        CREATE INDEX IF NOT EXISTS pending_read ON articles(read,id,guid) WHERE dirty_read;
+        CREATE INDEX IF NOT EXISTS pending_star ON articles(star,id,guid) WHERE dirty_star;
         CREATE TABLE IF NOT EXISTS account (id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS web_reader (account_id TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS web_session (
@@ -94,10 +108,27 @@ impl Library {
         )?;
         Ok(())
     }
+    pub fn toggle_folder(&self, remote: bool, folder: &str) -> Result<()> {
+        ensure!(!folder.is_empty(), "请选择文件夹");
+        let tx = self.0.unchecked_transaction()?;
+        if tx.execute(
+            "DELETE FROM collapsed_folders WHERE remote=? AND folder=?",
+            params![remote, folder],
+        )? == 0
+        {
+            tx.execute(
+                "INSERT INTO collapsed_folders VALUES (?,?)",
+                params![remote, folder],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn feeds(&self) -> Result<Vec<Feed>> {
         let mut s = self.0.prepare(
             "SELECT key,name,folder,remote,error,etag,modified,
-            (SELECT count(*) FROM displayed WHERE feed=key AND read=0)
+            (SELECT count(*) FROM displayed WHERE feed=key AND read=0),
+            EXISTS(SELECT 1 FROM collapsed_folders c WHERE c.remote=feeds.remote AND c.folder=feeds.folder)
             FROM feeds ORDER BY remote,folder COLLATE NOCASE,name COLLATE NOCASE",
         )?;
         Ok(s.query_map([], |r| {
@@ -110,6 +141,7 @@ impl Library {
                 etag: r.get(5)?,
                 modified: r.get(6)?,
                 unread: r.get(7)?,
+                collapsed: r.get(8)?,
             })
         })?
         .collect::<Result<_, _>>()?)
@@ -224,33 +256,61 @@ impl Library {
     pub fn mark(&self, ids: &[i64], star: bool, value: bool) -> Result<()> {
         let field = if star { "star" } else { "read" };
         let tx = self.0.unchecked_transaction()?;
-        // Web reading is strictly one-way. Its local overrides survive refreshes
-        // and disconnects without changing even an existing pending API write.
-        let web: bool =
-            tx.query_row("SELECT EXISTS(SELECT 1 FROM web_reader)", [], |r| r.get(0))?;
+        // Old releases promised these overrides were private. Only replace a
+        // field the user has just changed. Never enqueue the rest on upgrade.
         {
-            let mut overlay = tx.prepare(&format!(
-                "INSERT INTO web_marks(id,{field})
-                 SELECT id,?1 FROM articles JOIN feeds ON key=feed WHERE id=?2 AND remote
-                 ON CONFLICT(id) DO UPDATE SET {field}=?1"
-            ))?;
-            let mut s = tx.prepare(&format!(
+            let mut mark = tx.prepare(&format!(
                 "UPDATE articles SET {field}=?1,
-              dirty_{field}=(SELECT remote FROM feeds WHERE key=feed) WHERE id=?2 AND {field}<>?1"
+                dirty_{field}=(SELECT remote FROM feeds WHERE key=feed)
+                WHERE id=?2 AND ({field}<>?1 OR EXISTS(
+                  SELECT 1 FROM web_marks WHERE id=?2 AND {field} IS NOT NULL))"
             ))?;
+            let mut clear = tx.prepare(&format!("UPDATE web_marks SET {field}=NULL WHERE id=?"))?;
             for id in ids {
-                if !web || overlay.execute(params![value, id])? == 0 {
-                    s.execute(params![value, id])?;
-                }
+                mark.execute(params![value, id])?;
+                clear.execute([id])?;
             }
         }
+        tx.execute(
+            "DELETE FROM web_marks WHERE read IS NULL AND star IS NULL",
+            [],
+        )?;
         tx.commit()?;
         Ok(())
+    }
+    pub fn legacy_marks(&self) -> Result<bool> {
+        Ok(self
+            .0
+            .query_row("SELECT EXISTS(SELECT 1 FROM web_marks)", [], |row| {
+                row.get(0)
+            })?)
+    }
+    pub fn import_marks(&self) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE articles AS a SET
+            read=coalesce(m.read,a.read),star=coalesce(m.star,a.star),
+            dirty_read=a.dirty_read OR m.read IS NOT NULL,
+            dirty_star=a.dirty_star OR m.star IS NOT NULL
+            FROM web_marks AS m WHERE m.id=a.id AND EXISTS(
+                SELECT 1 FROM feeds WHERE key=a.feed AND remote)",
+            [],
+        )?;
+        tx.execute("DELETE FROM web_marks", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn has_pending(&self) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM articles WHERE dirty_star) OR EXISTS(SELECT 1 FROM articles WHERE dirty_read)",
+            [],
+            |r| r.get(0),
+        )?)
     }
     pub fn pending(&self, star: bool, value: bool) -> Result<Vec<String>> {
         let field = if star { "star" } else { "read" };
         let mut s = self.0.prepare(&format!(
-            "SELECT guid FROM articles WHERE dirty_{field} AND {field}=? LIMIT 100"
+            "SELECT guid FROM articles WHERE dirty_{field} AND {field}=? ORDER BY id LIMIT 100"
         ))?;
         Ok(s.query_map([value], |r| r.get(0))?
             .collect::<Result<_, _>>()?)
@@ -294,8 +354,7 @@ impl Library {
     pub fn sync(&self, id: &str, feeds: &[Feed], articles: &[(String, Article)]) -> Result<()> {
         self.store_remote(id, feeds, articles, false)
     }
-    // web_reader also controls offline marks, so it cannot indicate a live
-    // session. Only the opaque WebView2 profile name is persisted here.
+    // The reader cache can outlive a session. Only the opaque WebView2 profile name is persisted here.
     pub fn web_profile(&self) -> Result<Option<String>> {
         let profile: Option<String> = self
             .0
@@ -384,6 +443,7 @@ impl Library {
     pub fn forget(&self) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
         tx.execute("DELETE FROM feeds WHERE remote=1", [])?;
+        tx.execute("DELETE FROM collapsed_folders WHERE remote=1", [])?;
         tx.execute("DELETE FROM account", [])?;
         tx.commit()?;
         Ok(())

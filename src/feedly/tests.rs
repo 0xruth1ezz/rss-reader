@@ -301,10 +301,9 @@ fn session_fixture(state: crate::state::State) {
 fn expired_session_returns_to_native_controls_and_keeps_the_article() {
     let mut app = nsh_testing::Headless::start(crate::ui::engine("session")).unwrap();
     app.set_viewport(size(px(1260.), px(820.))).unwrap();
-    app.wait_for("已连接 Feedly，已同步最近 1 篇文章").unwrap();
+    app.wait_for("Offline copy").unwrap();
     app.press("Offline copy").unwrap();
     app.press("☆ 星标").unwrap();
-    app.press("同步 Feedly").unwrap();
     app.wait_for("登录 Feedly").unwrap();
     app.wait_for("★ 已星标").unwrap();
     app.press("星标").unwrap();
@@ -657,14 +656,9 @@ fn oauth_fixture(reader: crate::state::State) {
         folders.clone(),
         stories.clone(),
         who(),
-        // The next manual sync sees an expired token, renews, verifies the
-        // account, then uploads a queued read mark.
+        // Opening an article starts the upload. Renew, then verify before writing.
         denied(),
         ok(json!({"access_token":"replacement","expires_in":3600})),
-        who(),
-        folders,
-        stories,
-        who(),
         who(),
         ok(json!({"success":true})),
     ]);
@@ -680,12 +674,11 @@ fn oauth_fixture(reader: crate::state::State) {
 fn oauth_sync_recovers_from_expiry_in_the_reader() {
     let mut app = nsh_testing::Headless::start(crate::ui::engine("oauth")).unwrap();
     app.set_viewport(size(px(1260.), px(820.))).unwrap();
-    app.wait_for("已连接 Feedly，已同步最近 1 篇文章").unwrap();
-    app.wait_for("已连接 · 自动续期").unwrap();
+    app.wait_for("Native story").unwrap();
     app.press("Native story").unwrap();
     app.wait_for("标为未读").unwrap();
-    app.press("同步 Feedly").unwrap();
-    app.wait_for("已同步 Feedly 最近 1 篇文章").unwrap();
+    app.press("role:button[Feedly 选项]").unwrap();
+    app.wait_for("同步 Feedly").unwrap();
     app.wait_for("标为未读").unwrap();
     app.press("断开").unwrap();
     app.wait_for("登录 Feedly").unwrap();
@@ -714,4 +707,26 @@ fn invalid_token_responses_are_sanitized() {
         assert!(!format!("{error:#}").contains("private-test"));
         assert_eq!(requests.lock().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn saved_articles_use_the_personal_read_later_tag() {
+    let (api, requests) = client(vec![
+        ok(json!({"success":true})),
+        response("204 No Content", "", ""),
+    ]);
+    for save in [true, false] {
+        api.request(Request::Saved {
+            user: "demo",
+            ids: &["one/two+three".into()],
+            save,
+        })
+        .unwrap();
+    }
+    let calls = requests.lock().unwrap();
+    assert!(calls[0].starts_with("PUT /v3/tags/user%2Fdemo%2Ftag%2Fglobal.saved "));
+    assert!(calls[0].ends_with(r#"{"entryIds":["one/two+three"]}"#));
+    assert!(
+        calls[1].starts_with("DELETE /v3/tags/user%2Fdemo%2Ftag%2Fglobal.saved/one%2Ftwo+three ")
+    );
 }

@@ -67,6 +67,54 @@ fn read_body(stream: &IStream) -> Result<Vec<u8>> {
 }
 
 impl Control {
+    // ExecuteScript returns synchronously for a Promise. Poll the fixed status
+    // slot instead of exposing a page-to-host JavaScript message channel.
+    pub(super) fn write_reader(self: &Rc<Self>, job: &web::Write, poll: bool) -> Result<()> {
+        let controller = self.controller.borrow().clone().ok_or(E_FAIL)?;
+        let generation = job.generation;
+        let ticket = job.ticket;
+        let weak = Rc::downgrade(self);
+        // SAFETY: invoked on the UI STA. Recheck navigation on completion.
+        unsafe {
+            let browser = controller.CoreWebView2()?;
+            if !web::reader(&source(&browser)?)
+                || self
+                    .reader
+                    .as_ref()
+                    .is_none_or(|r| r.generation.get() != generation)
+            {
+                return Err(E_FAIL.into());
+            }
+            let script = if poll {
+                format!(
+                    r#"(() => {{ const s = window[Symbol.for("NetNewsWire.currentWrite")]; return s?.ticket === {ticket} && Number.isInteger(s.result) ? s.result : 6; }})()"#
+                )
+            } else {
+                job.script().map_err(|_| E_FAIL)?
+            };
+            browser.ExecuteScript(
+                &HSTRING::from(script),
+                &ExecuteScriptCompletedHandler::create(Box::new(move |status, value| {
+                    if let Some(c) = weak.upgrade()
+                        && c.reader
+                            .as_ref()
+                            .is_some_and(|r| r.generation.get() == generation)
+                    {
+                        let code = if status.is_ok() {
+                            value.parse::<u8>().unwrap_or(6)
+                        } else {
+                            6
+                        };
+                        if code != 0 {
+                            c.cx.emit("written", serde_json::json!([ticket, code]));
+                        }
+                    }
+                    Ok(())
+                })),
+            )
+        }
+    }
+
     pub(super) fn navigate_reader(&self, target: &str) -> Result<()> {
         let controller = self.controller.borrow().clone().ok_or(E_FAIL)?;
         // SAFETY: invoked via a fixed native command on the creating STA.

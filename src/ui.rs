@@ -96,7 +96,7 @@ impl Default for Store {
                 let oauth = feedly::registration_available();
                 effect(move || {
                     rows.set(a.rows.with(|all|Value::Array(all.iter().map(|r|json!({
-                        "id":r.id,"title":r.title,"date":stamp(r.date,false),"read":r.read,
+                        "id":r.id,"title":r.title,"date":stamp(r.date,false),"time":r.date,"read":r.read,
                         "star":r.star,"source":r.source,"body":r.body.split_whitespace().collect::<Vec<_>>().join(" ")
                     })).collect())));
                 });
@@ -104,7 +104,7 @@ impl Default for Store {
                     feeds.set(a.feeds.with(|all| {
                         Value::Array(all.iter().map(|f|json!({
                         "key":f.key,"name":f.name,"folder":f.folder,"remote":f.remote,
-                        "unread":f.unread,"error":f.error
+                        "unread":f.unread,"error":f.error,"collapsed":f.collapsed
                     })).collect())
                     }));
                 });
@@ -113,6 +113,7 @@ impl Default for Store {
                         sel.as_ref().map_or(Value::Null, |item| {
                             let mut data = json!(item);
                             data["date"] = stamp(item.date, true).into();
+                            data["time"] = item.date.into();
                             data
                         })
                     }));
@@ -120,8 +121,11 @@ impl Default for Store {
                 effect(move || {
                     a.feeds.with(|_| ());
                     model.set(json!({
-                        "filter":a.filter.get(),"query":a.query.get(),"busy":a.busy.get(),
+                        "filter":a.filter.get(),"scope":a.scope.get(),"query":a.query.get(),"busy":a.busy.get(),
                         "status":a.status.get(),"adding":a.adding.get(),"editing":a.editing.get(),
+                        "write":a.write.get(),"writeError":a.write_error.get(),
+                        "legacy":a.db().legacy_marks().unwrap_or_default(),
+                        "pending":a.db().has_pending().unwrap_or_default(),
                         "draft":a.draft.get(),"folder":a.folder.get(),"remote":a.remote_add.get(),
                         "login":a.login.get(),"web":a.web_profile.with(Option::is_some),"profile":a.web_profile.get(),
                         "restoring":a.restoring.get(),"webReady":a.web_ready.get(),
@@ -194,6 +198,12 @@ fn dispatch(a: State, name: &str, value: Value) -> anyhow::Result<()> {
     match name {
         "refresh" => a.refresh(),
         "filter" => a.choose(serde_json::from_value::<Filter>(value)?),
+        "scope" => a.set_scope(serde_json::from_value(value)?),
+        "toggleFolder" => {
+            let (remote, folder): (bool, String) = serde_json::from_value(value)?;
+            a.db().toggle_folder(remote, &folder)?;
+            a.feeds.set(a.db().feeds()?);
+        }
         "query" => {
             a.query.set(string());
             a.search();
@@ -239,7 +249,7 @@ fn dispatch(a: State, name: &str, value: Value) -> anyhow::Result<()> {
         }
         "begin" if !a.login.get_untracked() => {
             a.begin(true);
-            a.remote_add.set(value == true && a.connected());
+            a.remote_add.set(value == true && a.can_sync());
         }
         "cancel" => a.begin(false),
         "add" => {
@@ -254,7 +264,7 @@ fn dispatch(a: State, name: &str, value: Value) -> anyhow::Result<()> {
                 .with_untracked(|fs| fs.iter().find(|f| f.key == string()).cloned())
                 .context("找不到订阅")?;
             if feed.remote {
-                if name == "remove" && a.connected() {
+                if name == "remove" && a.can_sync() {
                     a.remove_remote(feed)
                 }
             } else if name == "edit" {
@@ -264,6 +274,7 @@ fn dispatch(a: State, name: &str, value: Value) -> anyhow::Result<()> {
             }
         }
         "opml" => a.opml(value == true),
+        "importMarks" => a.import_marks()?,
         "forget" => a.remove(None),
         "web" => a.open_web()?,
         "hide" => {

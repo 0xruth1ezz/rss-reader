@@ -55,6 +55,12 @@ function Workspace() {
   keymap.bind("ctrl+r", () => {
     if (!settings() && !state().login && !state().busy) send("refresh");
   });
+  const message = () =>
+    state().writeError ||
+    state().status ||
+    (state().pending && !state().webReady && !state().connected && !state().restoring
+      ? "Feedly 有待同步更改"
+      : "");
   return (
     <View style={{ flex: 1, backgroundColor: tone().paper }}>
       <If when={state().adding}>
@@ -110,7 +116,15 @@ function Workspace() {
           gap: 12,
         }}
       >
-        <Text style={{ flex: 1, fontSize: 13, color: tone().body, numberOfLines: 1 }}>{state().status}</Text>
+        <Text style={{ flex: 1, fontSize: 13, color: tone().body, numberOfLines: 1 }}>{message()}</Text>
+        <If when={!!state().writeError && state().webReady}>
+          <Tool
+            label={state().pending ? "重试同步" : "刷新核对"}
+            compact
+            press={() => send("sync")}
+            disabled={state().busy || !!state().write}
+          />
+        </If>
         <Tool label="设置栏宽" compact press={configure} />
         <Tool label="恢复栏宽" compact press={() => resize([228, 338])} />
       </View>

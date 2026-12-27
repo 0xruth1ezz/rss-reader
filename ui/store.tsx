@@ -14,6 +14,7 @@ export type Feed = {
   folder: string;
   remote: boolean;
   unread: number;
+  collapsed: boolean;
   error: string;
 };
 export type Summary = {
@@ -22,12 +23,15 @@ export type Summary = {
   body: string;
   source: string;
   date: string;
+  time: number;
   star: boolean;
   read: boolean;
 };
 export type Article = Summary & { html: string; url: string; byline: string };
+export type ReadScope = "All" | "Unread" | "Read";
 interface Model {
   fatal?: string;
+  scope: ReadScope;
   filter: Filter;
   query: string;
   busy: boolean;
@@ -40,6 +44,10 @@ interface Model {
   login: boolean;
   web: boolean;
   webReady: boolean;
+  write: { ticket: number; change: { kind: "mark" | "subscription" } } | null;
+  writeError: string;
+  pending: boolean;
+  legacy: boolean;
   profile: string | null;
   restoring: boolean;
   notice: string;
@@ -51,6 +59,8 @@ interface Model {
   widths: [number, number];
 }
 interface Actions {
+  toggleFolder: [boolean, string];
+  scope: ReadScope;
   refresh: null;
   filter: Filter;
   query: string;
@@ -64,6 +74,7 @@ interface Actions {
   edit: string;
   remove: string;
   opml: boolean;
+  importMarks: null;
   forget: null;
   web: null;
   hide: null;

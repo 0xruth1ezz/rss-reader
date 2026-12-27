@@ -1,4 +1,4 @@
-import { computed, Image, Scroll, Text, View } from "nsh";
+import { computed, Image, Scroll, signal, Text, View } from "nsh";
 import { feeds, logo, send, state, type Filter } from "./store";
 import { bar, focus, font, lift, line, tone } from "./theme";
 import { Glyph, SourceMark, Tool } from "./Controls";
@@ -26,7 +26,7 @@ function Nav(p: {
       style={{
         ...line,
         height: p.filter === "All" ? 50 : 38,
-        paddingLeft: p.child ? 21 : 11,
+        paddingLeft: p.child ? 44 : 11,
         paddingRight: 12,
         gap: 10,
         borderRadius: 8,
@@ -64,6 +64,7 @@ function Nav(p: {
 }
 
 function Account(p: { remote: boolean }) {
+  const options = signal(false);
   const groups = computed(() => {
     const byFolder = new Map<string, ReturnType<typeof feeds>>();
     for (const feed of feeds()) {
@@ -74,55 +75,34 @@ function Account(p: { remote: boolean }) {
     return Array.from(byFolder, ([name, items]) => ({
       name,
       items,
+      collapsed: !!name && items[0].collapsed,
       unread: items.reduce((n, s) => n + s.unread, 0),
     }));
   });
   return (
     <View style={{ marginTop: 18 }}>
-      <Nav
-        filter={{ Account: p.remote }}
-        icon={p.remote ? "\uE753" : "\uE7F8"}
-        title={p.remote ? "Feedly" : "本地订阅"}
-      />
+      <View style={line}>
+        <View style={{ flex: 1 }}>
+          <Nav
+            filter={{ Account: p.remote }}
+            icon={p.remote ? "\uE753" : "\uE7F8"}
+            title={p.remote ? "Feedly" : "本地订阅"}
+          />
+        </View>
+        <If when={p.remote && (state().web || state().connected || state().cached)}>
+          <Tool
+            label="Feedly 选项"
+            icon={"\uE712"}
+            compact
+            selected={options()}
+            press={() => options.update((v) => !v)}
+          />
+        </If>
+      </View>
       <If when={p.remote}>
-        <View style={{ paddingHorizontal: 6, marginBottom: 4 }}>
-          <If when={state().web || state().connected}>
-            <Text
-              style={{
-                fontSize: 12,
-                color: tone().muted,
-                paddingLeft: 7,
-                paddingVertical: 4,
-                numberOfLines: 2,
-              }}
-            >
-              {state().web
-                ? state().webReady
-                  ? "网页阅读 · 标记仅本机"
-                  : state().restoring
-                    ? "正在恢复登录…"
-                    : "网页需要登录"
-                : state().renewable
-                  ? "已连接 · 自动续期"
-                  : "已连接 · 到期需重新授权"}
-            </Text>
-            <View style={{ ...line, justifyContent: "space-between" }}>
-              <Tool
-                label={state().web ? "打开网页" : "同步 Feedly"}
-                compact
-                press={() => (state().web ? send("web") : send("sync"))}
-                disabled={state().busy}
-              />
-              <Tool label="断开" compact press={() => send("disconnect")} />
-            </View>
-            <If when={state().connected}>
-              <Tool
-                label="添加 Feedly 订阅"
-                outline
-                press={() => send("begin", true)}
-                disabled={state().busy}
-              />
-            </If>
+        <View style={{ paddingHorizontal: 6, marginBottom: 4, gap: 2 }}>
+          <If when={state().web && !state().webReady && !state().restoring}>
+            <Tool label="重新登录" outline press={() => send("web")} disabled={state().busy} />
           </If>
           <If when={!state().web && !state().connected}>
             <View style={{ ...line, gap: 4 }}>
@@ -137,20 +117,78 @@ function Account(p: { remote: boolean }) {
               <Tool label="API 登录" compact press={() => send("api")} disabled={state().busy} />
             </View>
           </If>
+          <If when={options()}>
+            <If when={state().webReady || state().connected}>
+              <Tool
+                label="添加 Feedly 订阅"
+                press={() => {
+                  options.set(false);
+                  send("begin", true);
+                }}
+                disabled={state().busy || !!state().write}
+              />
+              <Tool label="同步 Feedly" press={() => send("sync")} disabled={state().busy || !!state().write} />
+              <If when={state().legacy}>
+                <Tool
+                  label="同步旧标记"
+                  press={() => send("importMarks")}
+                  disabled={state().busy || !!state().write}
+                />
+              </If>
+            </If>
+            <If when={state().web}>
+              <Tool label="打开网页" press={() => send("web")} disabled={state().busy} />
+            </If>
+            <If when={state().web || state().connected}>
+              <Tool
+                label="断开"
+                press={() => {
+                  options.set(false);
+                  send("disconnect");
+                }}
+                disabled={state().busy}
+              />
+            </If>
+            <If when={state().cached}>
+              <Tool label="清除 Feedly 缓存" press={() => send("forget")} disabled={state().busy} />
+            </If>
+          </If>
         </View>
       </If>
       <Each of={groups()}>
         {(group) => (
           <View>
             <If when={!!group().name}>
-              <Nav
-                title={group().name}
-                filter={{ Folder: [p.remote, group().name] }}
-                icon={"\uE8B7"}
-                count={group().unread}
-              />
+              <View style={line}>
+                <View
+                  role="button"
+                  accessibilityLabel={(group().collapsed ? "展开" : "收起") + group().name}
+                  accessibilityState={{ expanded: !group().collapsed }}
+                  onPress={() => send("toggleFolder", [p.remote, group().name])}
+                  style={{
+                    width: 26,
+                    height: 32,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    cursor: "pointer",
+                    borderRadius: 6,
+                  }}
+                  focusVisibleStyle={focus()}
+                  hoverStyle={{ backgroundColor: tone().hover }}
+                >
+                  <Glyph code={group().collapsed ? "\uE76C" : "\uE70D"} size={12} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Nav
+                    title={group().name}
+                    filter={{ Folder: [p.remote, group().name] }}
+                    icon={"\uE8B7"}
+                    count={group().unread}
+                  />
+                </View>
+              </View>
             </If>
-            <Each of={group().items}>
+            <Each of={group().collapsed ? [] : group().items}>
               {(feed) => (
                 <Nav
                   child={!!group().name}
@@ -165,11 +203,6 @@ function Account(p: { remote: boolean }) {
           </View>
         )}
       </Each>
-      <If when={p.remote && state().cached}>
-        <View style={{ alignItems: "flex-start", marginTop: 6 }}>
-          <Tool label="清除 Feedly 缓存" press={() => send("forget")} disabled={state().busy} />
-        </View>
-      </If>
     </View>
   );
 }

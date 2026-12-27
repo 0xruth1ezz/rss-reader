@@ -457,3 +457,135 @@ fn close_to_tray_restore_and_explicit_quit() {
     app.settle();
     assert!(app.quit());
 }
+
+#[test]
+fn folders_toggle_independently_and_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("folders.sqlite");
+    let db = Library::open(&path).unwrap();
+    let local = Feed {
+        key: "https://example.test/feed".into(),
+        name: "Local Journal".into(),
+        folder: "News".into(),
+        ..Default::default()
+    };
+    let remote = Feed {
+        key: "feed/https://example.test/feed".into(),
+        name: "Remote Journal".into(),
+        folder: local.folder.clone(),
+        remote: true,
+        ..Default::default()
+    };
+    db.add(&local).unwrap();
+    db.sync("demo", &[remote], &[]).unwrap();
+    db.toggle_folder(false, "News").unwrap();
+    drop(db);
+    let db = Library::open(&path).unwrap();
+    let feeds = db.feeds().unwrap();
+    assert!(feeds[0].collapsed && !feeds[1].collapsed);
+    db.toggle_folder(true, "News").unwrap();
+    db.forget().unwrap();
+    assert!(db.feeds().unwrap()[0].collapsed);
+    db.toggle_folder(false, "News").unwrap();
+    assert!(!db.feeds().unwrap()[0].collapsed);
+}
+
+#[test]
+fn desktop_scope_and_folder_disclosure_keep_the_current_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scope.sqlite");
+    let db = Library::open(&path).unwrap();
+    let source = "feed/https://example.test/feed";
+    let feed = Feed {
+        key: source.into(),
+        name: "Journal".into(),
+        folder: "Science".into(),
+        remote: true,
+        ..Default::default()
+    };
+    let stories = ["Unread one", "Read two", "Unread three"]
+        .iter()
+        .enumerate()
+        .map(|(i, title)| {
+            (
+                source.to_string(),
+                Article {
+                    guid: i.to_string(),
+                    title: title.to_string(),
+                    read: i == 1,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    db.sync("demo", &[feed], &stories).unwrap();
+    let mut app =
+        nsh_testing::Headless::start(crate::ui::engine(&format!("database:{}", path.display())))
+            .unwrap();
+    app.set_viewport(size(px(980.), px(580.))).unwrap();
+    let journal = "role:button[Journal]";
+    app.wait_for(journal).unwrap();
+    app.press(journal).unwrap();
+    app.press("role:button[收起Science]").unwrap();
+    app.wait_for("role:button[展开Science]").unwrap();
+    assert!(!app.screen().matches(journal).unwrap());
+    assert!(db.feeds().unwrap()[0].collapsed);
+    app.wait_for("Unread one").unwrap();
+    app.press("role:button[展开Science]").unwrap();
+    app.wait_for(journal).unwrap();
+    app.press("role:button[Science]").unwrap();
+    app.press("仅未读").unwrap();
+    app.wait_for("Unread three").unwrap();
+    assert!(!app.screen().matches("Read two").unwrap());
+    app.press("role:button[已读]").unwrap();
+    app.wait_for("Read two").unwrap();
+    assert!(!app.screen().matches("Unread one").unwrap());
+    app.press("role:button[全部]").unwrap();
+    app.wait_for("Unread one").unwrap();
+    app.type_text("text:搜索标题、来源和正文", "one").unwrap();
+    app.press("仅未读").unwrap();
+    app.on_dialog(|_| nsh_testing::DialogAnswer::Press("全部已读".into()));
+    app.press("全部已读").unwrap();
+    app.wait_for("暂无文章").unwrap();
+    assert_eq!(db.pending(false, true).unwrap(), ["0"]);
+    app.press("role:button[已读]").unwrap();
+    app.wait_for("Unread one").unwrap();
+    assert!(!app.screen().matches("Read two").unwrap());
+}
+
+#[test]
+fn unread_keyboard_navigation_resumes_at_the_removed_story() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("navigation.sqlite");
+    let db = Library::open(&path).unwrap();
+    let feed = Feed {
+        key: "feed/https://example.test".into(),
+        name: "Journal".into(),
+        remote: true,
+        ..Default::default()
+    };
+    let items = (1..=3)
+        .map(|n| {
+            (
+                feed.key.clone(),
+                Article {
+                    guid: n.to_string(),
+                    title: format!("Story {n}"),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    db.sync("demo", &[feed], &items).unwrap();
+    let mut app =
+        nsh_testing::Headless::start(crate::ui::engine(&format!("database:{}", path.display())))
+            .unwrap();
+    app.wait_for("Story 2").unwrap();
+    app.press("仅未读").unwrap();
+    app.press("Story 2").unwrap();
+    app.wait_for("标为未读").unwrap();
+    app.press_key("alt+down").unwrap();
+    app.settle();
+    assert_eq!(db.pending(false, true).unwrap(), ["1", "2"]);
+    assert_eq!(db.list(&Filter::Unread, "").unwrap()[0].title, "Story 3");
+}

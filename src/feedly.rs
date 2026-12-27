@@ -1,5 +1,4 @@
-//! Feedly API mode uses the native HTTP client. Web reading mode only
-//! accepts data loaded by the official reader in its own WebView2.
+//! API mode uses native HTTP. Web mode delegates account operations to Feedly in WebView2.
 use crate::{
     db::{Article, Feed, Library},
     local,
@@ -57,11 +56,28 @@ fn at_api(u: &Url) -> bool {
 enum Request<'a> {
     Profile,
     Collections,
-    Articles { user: &'a str, next: &'a str },
-    Mark { action: &'a str, ids: &'a [String] },
+    Articles {
+        user: &'a str,
+        next: &'a str,
+    },
+    Mark {
+        action: &'a str,
+        ids: &'a [String],
+    },
+    Saved {
+        user: &'a str,
+        ids: &'a [String],
+        save: bool,
+    },
     CreateFolder(&'a str),
-    Subscribe { folder: &'a str, key: &'a str },
-    Unsubscribe { folder: &'a str, key: &'a str },
+    Subscribe {
+        folder: &'a str,
+        key: &'a str,
+    },
+    Unsubscribe {
+        folder: &'a str,
+        key: &'a str,
+    },
 }
 impl Request<'_> {
     fn url(&self) -> Result<Url> {
@@ -70,6 +86,21 @@ impl Request<'_> {
             Self::Profile => url.set_path("/v3/profile"),
             Self::Collections | Self::CreateFolder(_) => url.set_path("/v3/collections"),
             Self::Mark { .. } => url.set_path("/v3/markers"),
+            Self::Saved { user, ids, save } => {
+                ensure!(!ids.is_empty(), "缺少文章 ID");
+                let mut path = url.path_segments_mut().unwrap();
+                path.pop_if_empty()
+                    .push("tags")
+                    .push(&format!("user/{user}/tag/global.saved"));
+                if !save {
+                    ensure!(
+                        ids.iter()
+                            .all(|s| !s.is_empty() && !s.contains(',') && s != "." && s != ".."),
+                        "无效文章 ID"
+                    );
+                    path.push(&ids.join(","));
+                }
+            }
             Self::Articles { user, next } => {
                 url.set_path("/v3/streams/contents");
                 let mut q = url.query_pairs_mut();
@@ -104,11 +135,19 @@ fn send_api(http: &ureq::Agent, req: Request<'_>, token: &str) -> Result<Respons
     let endpoint = url.as_str();
     let write = matches!(
         req,
-        Request::Mark { .. } | Request::Subscribe { .. } | Request::Unsubscribe { .. }
+        Request::Mark { .. }
+            | Request::Saved { .. }
+            | Request::Subscribe { .. }
+            | Request::Unsubscribe { .. }
     );
     let response = match req {
         Request::Profile | Request::Collections | Request::Articles { .. } => http
             .get(endpoint)
+            .header("Authorization", bearer)
+            .header("Accept", "application/json")
+            .call(),
+        Request::Saved { save: false, .. } => http
+            .delete(endpoint)
             .header("Authorization", bearer)
             .header("Accept", "application/json")
             .call(),
@@ -118,6 +157,7 @@ fn send_api(http: &ureq::Agent, req: Request<'_>, token: &str) -> Result<Respons
                     http.post(endpoint),
                     json!({"action":action,"type":"entries","entryIds":ids}),
                 ),
+                Request::Saved { ids, .. } => (http.put(endpoint), json!({"entryIds":ids})),
                 Request::CreateFolder(label) => (http.post(endpoint), json!({"label":label})),
                 Request::Subscribe { key, .. } => (http.put(endpoint), json!({"id":key})),
                 Request::Unsubscribe { key, .. } => {
@@ -312,12 +352,14 @@ pub async fn sync(db: Rc<Library>, session: Session) -> Result<usize> {
     let expected = id.clone();
     let snap = blocking(move || download(&agent, &expected)).await??;
     db.sync(&id, &snap.feeds, &snap.entries)?;
-    for (star, value, action) in [
-        (false, true, "markAsRead"),
-        (false, false, "keepUnread"),
-        (true, true, "markAsSaved"),
-        (true, false, "markAsUnsaved"),
-    ] {
+    upload_marks(db, session).await?;
+    Ok(snap.entries.len())
+}
+
+pub const MARKS: [(bool, bool); 4] = [(false, true), (false, false), (true, true), (true, false)];
+pub async fn upload_marks(db: Rc<Library>, session: Session) -> Result<()> {
+    let id = db.account()?;
+    for (star, value) in MARKS {
         loop {
             let ids = db.pending(star, value)?;
             if ids.is_empty() {
@@ -327,14 +369,25 @@ pub async fn sync(db: Rc<Library>, session: Session) -> Result<usize> {
             let expected = id.clone();
             let ids = blocking(move || -> Result<_> {
                 verify(&agent, &expected)?;
-                agent.request(Request::Mark { action, ids: &ids })?;
+                agent.request(if star {
+                    Request::Saved {
+                        user: &expected,
+                        ids: &ids,
+                        save: value,
+                    }
+                } else {
+                    Request::Mark {
+                        action: if value { "markAsRead" } else { "keepUnread" },
+                        ids: &ids,
+                    }
+                })?;
                 Ok(ids)
             })
             .await??;
             db.ack(star, value, &ids)?;
         }
     }
-    Ok(snap.entries.len())
+    Ok(())
 }
 
 // Resolve a collection by label on the verified account. Never send an ID
