@@ -83,6 +83,10 @@ impl Library {
         CREATE TABLE IF NOT EXISTS web_catalog(
             account_id TEXT PRIMARY KEY REFERENCES web_reader(account_id) ON DELETE CASCADE,
             data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS initial_streams(
+            source TEXT PRIMARY KEY REFERENCES feeds(key) ON DELETE CASCADE,
+            retry_at INTEGER DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS due_streams ON initial_streams(retry_at) WHERE retry_at IS NOT NULL;
         CREATE TABLE IF NOT EXISTS web_counts (
             source TEXT PRIMARY KEY REFERENCES feeds(key) ON DELETE CASCADE, unread INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS web_members(
@@ -97,7 +101,9 @@ impl Library {
         CREATE VIEW IF NOT EXISTS displayed AS
             SELECT a.id,feed,guid,title,url,byline,body,date,html,
                 coalesce(m.read,a.read) AS read, coalesce(m.star,a.star) AS star
-            FROM articles a LEFT JOIN web_marks m ON m.id=a.id AND EXISTS (SELECT 1 FROM web_reader);")?;
+            FROM articles a LEFT JOIN web_marks m ON m.id=a.id AND EXISTS (SELECT 1 FROM web_reader);
+        INSERT OR IGNORE INTO initial_streams(source,retry_at)
+            SELECT key,NULL FROM active_feeds WHERE remote AND EXISTS(SELECT 1 FROM articles WHERE feed=key);")?;
         Ok(Self(c))
     }
     // The reading pane receives the remainder, including any window resize.
@@ -282,9 +288,25 @@ impl Library {
         Ok(())
     }
     pub fn list(&self, filter: &Filter, q: &str) -> Result<Vec<Article>> {
+        self.list_view(filter, q, &Default::default())
+    }
+    pub fn list_view(
+        &self,
+        filter: &Filter,
+        q: &str,
+        opened: &std::collections::HashSet<i64>,
+    ) -> Result<Vec<Article>> {
+        let ids;
         let (clause, feed) = match filter {
             Filter::All => ("1", ""),
             Filter::Today => ("date>=?2", ""),
+            Filter::Unread if !opened.is_empty() => {
+                ids = serde_json::to_string(opened)?;
+                (
+                    "NOT read OR id IN (SELECT value FROM json_each(?1))",
+                    ids.as_str(),
+                )
+            }
             Filter::Unread => ("NOT read", ""),
             Filter::Starred => ("star", ""),
             Filter::Account(true) => ("remote", ""),
@@ -500,6 +522,7 @@ impl Library {
         let tx = self.0.unchecked_transaction()?;
         self.store_remote_in(&tx, id, feeds, articles, true)?;
         if let Some(catalog) = catalog {
+            Self::track_streams(&tx, feeds)?;
             tx.execute("DELETE FROM web_members", [])?;
             let mut insert = tx.prepare("INSERT OR IGNORE INTO web_members VALUES(?,?)")?;
             for group in &catalog.groups {
@@ -570,6 +593,9 @@ impl Library {
                 params![f.key, f.name, f.folder],
             )?;
         }
+        if !web {
+            Self::track_streams(tx, feeds)?;
+        }
         for (key, a) in articles {
             if feeds.iter().any(|f| &f.key == key) {
                 Self::put(tx, key, a, true)?;
@@ -577,6 +603,75 @@ impl Library {
         }
         Ok(())
     }
+    // Reconcile only authoritative subscription lists. A feed can belong to several folders.
+    // NULL marks a completed initial load, even for a legitimately empty feed.
+    fn track_streams(tx: &Connection, feeds: &[Feed]) -> Result<()> {
+        let keys = serde_json::to_string(&feeds.iter().map(|f| &f.key).collect::<Vec<_>>())?;
+        tx.execute(
+            "DELETE FROM initial_streams WHERE source NOT IN (SELECT value FROM json_each(?1))",
+            [&keys],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO initial_streams(source) SELECT value FROM json_each(?1)",
+            [&keys],
+        )?;
+        Ok(())
+    }
+
+    pub fn next_stream(&self) -> Result<Option<String>> {
+        // Don't acquire a write lock on idle ticks.
+        if !self
+            .0
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM initial_streams WHERE retry_at <= unixepoch())",
+            )?
+            .query_row([], |row| row.get::<_, bool>(0))?
+        {
+            return Ok(None);
+        }
+        // A short lease lets the rest of the queue advance after a failure or interruption.
+        Ok(self
+            .0
+            .query_row(
+                "UPDATE initial_streams SET retry_at=unixepoch()+120 WHERE source=(
+                SELECT source FROM initial_streams WHERE retry_at <= unixepoch()
+                ORDER BY retry_at,rowid LIMIT 1
+             ) RETURNING source",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn finish_stream(&self, key: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE initial_streams SET retry_at=NULL WHERE source=?1 AND retry_at IS NOT NULL",
+            [key],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_initial_articles(
+        &self,
+        account: &str,
+        key: &str,
+        articles: &[Article],
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        self.check_account(account)?;
+        if tx.execute(
+            "UPDATE initial_streams SET retry_at=NULL WHERE source=?1 AND retry_at IS NOT NULL",
+            [key],
+        )? > 0
+        {
+            for article in articles {
+                Self::put(&tx, key, article, true)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn forget(&self) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
         tx.execute("DELETE FROM feeds WHERE remote=1", [])?;

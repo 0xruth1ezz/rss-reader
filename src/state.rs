@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use nsh_core::prelude::*;
-use std::{rc::Rc, time::Duration};
+use std::{collections::HashSet, rc::Rc, time::Duration};
 
 #[derive(Copy, Clone)]
 pub struct State {
@@ -21,6 +21,8 @@ pub struct State {
     pub selection: Signal<Option<Article>>,
     pub filter: Signal<Filter>,
     pub scope: Signal<ReadScope>,
+    // Only the rows opened in this unread view survive its read filter.
+    opened: Signal<HashSet<i64>>,
     pub query: Signal<String>,
     pub status: Signal<String>,
     pub adding: Signal<bool>,
@@ -37,6 +39,7 @@ pub struct State {
     ticket: Signal<u64>,
     pub write: Signal<Option<feedly::web::Write>>,
     pub stream: Signal<Option<feedly::web::Write>>,
+    api_downloading: Signal<bool>,
     pub stream_error: Signal<Option<(String, String)>>,
     pub write_error: Signal<String>,
     pub web_notice: Signal<String>,
@@ -67,6 +70,7 @@ impl State {
             selection: signal_with(None, SignalEquals::Never),
             filter: signal(Filter::All),
             scope: signal(ReadScope::All),
+            opened: signal(HashSet::new()),
             query: signal(String::new()),
             status: signal(status.clone()),
             adding: signal(false),
@@ -83,6 +87,7 @@ impl State {
             ticket: signal(0),
             write: signal(None),
             stream: signal(None),
+            api_downloading: signal(false),
             stream_error: signal(None),
             write_error: signal(String::new()),
             web_notice: signal(status),
@@ -100,6 +105,11 @@ impl State {
                 }
             });
         }
+        set_interval(Duration::from_secs(1), move || {
+            if let Err(error) = a.prefetch_next() {
+                a.status.set(error.to_string());
+            }
+        });
         set_interval(Duration::from_secs(900), move || {
             if !a.login.get_untracked() {
                 a.refresh()
@@ -137,14 +147,20 @@ impl State {
         }
     }
     pub fn search(self) {
-        match self
-            .db()
-            .list(&self.filter.get_untracked(), &self.query.get_untracked())
-        {
+        let rows = self.opened.with_untracked(|opened| {
+            self.db().list_view(
+                &self.filter.get_untracked(),
+                &self.query.get_untracked(),
+                opened,
+            )
+        });
+        match rows {
             Ok(mut rows) => {
                 match self.scope.get_untracked() {
                     ReadScope::All => (),
-                    ReadScope::Unread => rows.retain(|r| !r.read),
+                    ReadScope::Unread => self.opened.with_untracked(|opened| {
+                        rows.retain(|r| !r.read || opened.contains(&r.id))
+                    }),
                     ReadScope::Read => rows.retain(|r| r.read),
                 }
                 self.rows.set(rows);
@@ -153,6 +169,9 @@ impl State {
         }
     }
     pub fn set_scope(self, scope: ReadScope) {
+        if scope != self.scope.get_untracked() {
+            self.opened.update(HashSet::clear);
+        }
         if self.filter.get_untracked() == Filter::Unread && scope != ReadScope::Unread {
             self.filter.set(Filter::All);
         }
@@ -161,11 +180,15 @@ impl State {
         self.load_selected();
     }
     pub fn choose(self, filter: Filter) {
-        match filter {
-            Filter::Unread => self.scope.set(ReadScope::Unread),
-            Filter::All | Filter::Today | Filter::Starred => self.scope.set(ReadScope::All),
-            _ => (),
+        let scope = match filter {
+            Filter::Unread => ReadScope::Unread,
+            Filter::All | Filter::Today | Filter::Starred => ReadScope::All,
+            _ => self.scope.get_untracked(),
+        };
+        if self.filter.get_untracked() != filter || self.scope.get_untracked() != scope {
+            self.opened.update(HashSet::clear);
         }
+        self.scope.set(scope);
         self.filter.set(filter);
         self.selection.set(None);
         self.query.set(String::new());
@@ -185,6 +208,11 @@ impl State {
             let read = a.read;
             self.selection.set(Some(a));
             if !read {
+                if self.scope.get_untracked() == ReadScope::Unread {
+                    self.opened.update(|opened| {
+                        opened.insert(id);
+                    });
+                }
                 self.mark(&[id], false, true)
             }
         }

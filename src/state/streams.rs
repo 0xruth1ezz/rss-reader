@@ -6,6 +6,55 @@ use feedly::{
 };
 
 impl State {
+    // Start at most one initial page per second. A selected feed can take over
+    // the WebView stream slot without touching the read/star write slot.
+    pub(super) fn prefetch_next(self) -> Result<()> {
+        if self.login.get_untracked()
+            || self.busy.get_untracked()
+            || self.api_downloading.get_untracked()
+            || self.stream.with_untracked(Option::is_some)
+            || self.write.with_untracked(Option::is_some)
+        {
+            return Ok(());
+        }
+        if self.web_ready.get_untracked() && self.verified.get_untracked() {
+            if let Some(id) = self.db().next_stream()? {
+                self.request_stream(id, false, true)?;
+            }
+        } else if let Some(session) = self.session.get_untracked()
+            && let Some(key) = self.db().next_stream()?
+        {
+            let account = self.db().account()?;
+            self.api_downloading.set(true);
+            self.run(async move {
+                let agent = session.clone();
+                let (user, source) = (account.clone(), key.clone());
+                let result =
+                    blocking(move || feedly::initial_articles(&agent, &user, &source)).await;
+                self.api_downloading.set(false);
+                if !self
+                    .session
+                    .with_untracked(|s| s.as_ref().is_some_and(|s| s.same_session(&session)))
+                {
+                    return Ok(());
+                }
+                match result? {
+                    Ok(articles) => {
+                        self.db().save_initial_articles(&account, &key, &articles)?;
+                        self.reload();
+                    }
+                    Err(error) if error.is::<feedly::AuthRequired>() => {
+                        self.session.set(None);
+                        return Err(error);
+                    }
+                    Err(_) => (), // The lease will expire and let this feed retry.
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
     fn selected_stream(self) -> Option<String> {
         match self.filter.get_untracked() {
             Filter::Feed(id) if id.starts_with("feed/") => Some(id),
@@ -25,7 +74,14 @@ impl State {
                 self.stream.set(None);
                 self.stream_error.set(Some((id, e.to_string())));
             }
-        } else {
+        } else if !self.stream.with_untracked(|job| {
+            matches!(
+                job.as_ref().map(|j| &j.change),
+                Some(Change::Manage {
+                    action: Operation::LoadStream { initial: true, .. }
+                })
+            )
+        }) {
             self.stream.set(None);
         }
     }
@@ -33,10 +89,10 @@ impl State {
     pub(super) fn load_stream(self, id: String) -> Result<()> {
         let unread_only = self.scope.get_untracked() == ReadScope::Unread
             && self.selected_stream().as_ref() == Some(&id);
-        self.request_stream(id, unread_only)
+        self.request_stream(id, unread_only, false)
     }
 
-    fn request_stream(self, id: String, unread_only: bool) -> Result<()> {
+    fn request_stream(self, id: String, unread_only: bool, initial: bool) -> Result<()> {
         anyhow::ensure!(
             self.web_ready.get_untracked() && self.verified.get_untracked(),
             "请先刷新 Feedly"
@@ -47,15 +103,18 @@ impl State {
             ),
             "请刷新 Feedly 订阅列表"
         );
-        let change = Change::Manage {
-            action: Operation::LoadStream { id, unread_only },
-        };
-        if self
-            .stream
-            .with_untracked(|s| s.as_ref().is_some_and(|j| j.change == change))
-        {
+        if self.stream.with_untracked(|job| matches!(job.as_ref().map(|j| &j.change),
+            Some(Change::Manage { action: Operation::LoadStream { id: active, unread_only: mode, .. } })
+                if *active == id && *mode == unread_only)) {
             return Ok(());
         }
+        let change = Change::Manage {
+            action: Operation::LoadStream {
+                id,
+                unread_only,
+                initial,
+            },
+        };
         let ticket = self.ticket.get_untracked() + 1;
         let job = Write {
             ticket,
@@ -65,7 +124,9 @@ impl State {
         };
         anyhow::ensure!(job.valid(), "无效的 Feedly 订阅源");
         self.ticket.set(ticket);
-        self.stream_error.set(None);
+        if !initial {
+            self.stream_error.set(None);
+        }
         self.stream.set(Some(job));
         self.owner.run(move || {
             set_timeout(Duration::from_secs(25), move || {
@@ -83,7 +144,7 @@ impl State {
             return;
         }
         let Change::Manage {
-            action: Operation::LoadStream { id, .. },
+            action: Operation::LoadStream { id, initial, .. },
         } = job.change
         else {
             return;
@@ -99,7 +160,9 @@ impl State {
             6 => "未收到 Feedly 文章，请重试",
             _ => "Feedly 文章加载失败，请重试",
         };
-        self.stream_error.set(Some((id, msg.to_owned())));
+        if !initial || self.selected_stream().as_ref() == Some(&id) {
+            self.stream_error.set(Some((id, msg.to_owned())));
+        }
     }
 
     // Only finish when the matching response is parsed and stored. A successful
@@ -113,6 +176,7 @@ impl State {
                 Operation::LoadStream {
                     id: requested,
                     unread_only,
+                    initial,
                 },
         } = job.change
         else {
@@ -122,9 +186,6 @@ impl State {
             return;
         }
         self.stream.set(None);
-        if received_unread {
-            return;
-        }
         let has_unread = self.catalog.with_untracked(|catalog| {
             let group = catalog.groups.iter().find(|g| g.id == id);
             self.feeds.with_untracked(|feeds| {
@@ -135,14 +196,26 @@ impl State {
                 })
             })
         });
-        if has_unread {
-            if !unread_only && self.request_stream(requested.clone(), true).is_ok() {
+        if !received_unread && has_unread {
+            if !unread_only
+                && self
+                    .request_stream(requested.clone(), true, initial)
+                    .is_ok()
+            {
                 return;
             }
-            self.stream_error.set(Some((
-                requested,
-                "Feedly 有未读计数，但未返回可显示的文章".into(),
-            )));
+            if !initial || self.selected_stream().as_deref() == Some(id) {
+                self.stream_error.set(Some((
+                    requested,
+                    "Feedly 有未读计数，但未返回可显示的文章".into(),
+                )));
+            }
+            return;
+        }
+        if (initial || !unread_only)
+            && let Err(err) = self.db().finish_stream(id)
+        {
+            self.status.set(err.to_string());
         }
     }
 }

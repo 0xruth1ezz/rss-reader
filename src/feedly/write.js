@@ -24,6 +24,20 @@ function write(job) {
     if (data === false || data?.success === false || data?.error || data?.errorCode) throw 2;
     return data;
   }
+  async function loadStream(net, { id, unread_only }) {
+    check();
+    const result = decode(
+      await net.GET(
+        "!{cloud}/v3/streams/contents?streamId=" +
+          encodeURIComponent(id) +
+          "&count=100&unreadOnly=" +
+          (unread_only === true),
+      ),
+    );
+    check();
+    return Array.isArray(result?.items) && (!result.id || result.id === id) ? 1 : 6;
+  }
+
   async function organize(net, action) {
     const { op, id, key, keys, from, to } = action;
     if (op === "search" || op === "similar" || op === "keyword") {
@@ -155,16 +169,7 @@ function write(job) {
     }
     if (op === "loadStream") {
       checkStream();
-      const result = decode(
-        await net.GET(
-          "!{cloud}/v3/streams/contents?streamId=" +
-            encodeURIComponent(id) +
-            "&count=100&unreadOnly=" +
-            (action.unread_only === true),
-        ),
-      );
-      check();
-      return Array.isArray(result?.items) && (!result.id || result.id === id) ? 1 : 6;
+      return loadStream(net, action);
     }
     if (op === "showEmpty") {
       const value = action.enabled ? "show" : "hide";
@@ -396,7 +401,14 @@ function write(job) {
   async function perform() {
     check();
     const net = app.service("net");
-    if (!net?.GET || !net.POST) return 4;
+    if (!net?.GET) return 4;
+    // Background jobs already belong to the verified personal catalog. Avoid
+    // fetching profile and the entire catalog again for every newly added feed.
+    if (reading && job.change.action.initial === true) {
+      if (!job.change.action.id?.startsWith("feed/")) return 5;
+      return loadStream(net, job.change.action);
+    }
+    if (!net.POST) return 4;
     const profile = decode(await net.GET("!{cloud}/v3/profile"));
     if (profile?.id !== job.user) return 3;
     check();

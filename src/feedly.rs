@@ -58,7 +58,7 @@ enum Request<'a> {
     Profile,
     Collections,
     Articles {
-        user: &'a str,
+        stream: &'a str,
         next: &'a str,
     },
     Mark {
@@ -102,11 +102,18 @@ impl Request<'_> {
                     path.push(&ids.join(","));
                 }
             }
-            Self::Articles { user, next } => {
+            Self::Articles { stream, next } => {
                 url.set_path("/v3/streams/contents");
                 let mut q = url.query_pairs_mut();
-                q.append_pair("streamId", &format!("user/{user}/category/global.all"))
-                    .append_pair("count", "25")
+                q.append_pair("streamId", stream)
+                    .append_pair(
+                        "count",
+                        if stream.starts_with("feed/") {
+                            "100"
+                        } else {
+                            "25"
+                        },
+                    )
                     .append_pair("unreadOnly", "false");
                 if !next.is_empty() {
                     q.append_pair("continuation", next);
@@ -322,7 +329,7 @@ fn download(api: &Session, id: &str) -> Result<Snapshot> {
     let mut next = String::new();
     for _ in 0..4 {
         let page = api.request(Request::Articles {
-            user: id,
+            stream: &format!("user/{id}/category/global.all"),
             next: &next,
         })?;
         for item in page["items"].as_array().context("Feedly 文章信息不完整")? {
@@ -342,6 +349,29 @@ fn download(api: &Session, id: &str) -> Result<Snapshot> {
     }
     verify(api, id)?;
     Ok(Snapshot { feeds, entries })
+}
+
+pub fn initial_articles(api: &Session, user: &str, key: &str) -> Result<Vec<Article>> {
+    ensure!(key.starts_with("feed/"), "无效的订阅源");
+    verify(api, user)?;
+    let page = api.request(Request::Articles {
+        stream: key,
+        next: "",
+    })?;
+    ensure!(
+        page["id"].as_str().is_none_or(|id| id == key),
+        "订阅源不匹配"
+    );
+    let items = page["items"].as_array().context("缺少文章列表")?;
+    let articles: Vec<_> = items
+        .iter()
+        .take(100)
+        .filter(|item| item["origin"]["streamId"].as_str().is_none_or(|s| s == key))
+        .filter_map(|item| parse_article(key, item).ok().map(|(_, article)| article))
+        .filter(|article| !article.guid.is_empty())
+        .collect();
+    ensure!(items.is_empty() || !articles.is_empty(), "未收到有效文章");
+    Ok(articles)
 }
 
 pub async fn sync(db: Rc<Library>, session: Session) -> Result<usize> {

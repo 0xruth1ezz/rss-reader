@@ -1262,6 +1262,92 @@ mod tests {
     }
 
     #[test]
+    fn initial_pages_arrive_in_unread_without_opening_the_sources() {
+        use std::time::Duration;
+        let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
+        app.set_viewport(size(px(1280.), px(840.))).unwrap();
+        app.wait_for("登录 Feedly").unwrap();
+        app.press("登录 Feedly").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
+        let node = app.screen().id("id:feedly-web").unwrap();
+        let host = app.engine().control();
+        let emit = |name: &str, data: Value| {
+            host.dispatch_event(
+                node,
+                nsh_core::EventKind::NativeEvent,
+                nsh_core::EventPayload::Native {
+                    name: name.into(),
+                    data,
+                },
+            )
+        };
+        let mut collector = Collector::default();
+        let mut deliver = |endpoint, data: Value| {
+            if let Some(batch) = collector
+                .receive(2, endpoint, &serde_json::to_vec(&data).unwrap())
+                .unwrap()
+            {
+                emit("batch", json!(batch));
+            }
+        };
+        emit("generation", json!(2));
+        deliver(Endpoint::Profile, json!({"id":"demo"}));
+        deliver(Endpoint::Collections, json!([]));
+        app.wait_until("hide login", Duration::from_secs(2), |s| {
+            s.layout("id:feedly-web").unwrap().is_none()
+        })
+        .unwrap();
+        app.press("role:button[未读]").unwrap();
+        let a = "feed/https://example.test/video/1";
+        let b = "feed/https://example.test/video/2";
+        let folders = json!([{"id":"user/demo/category/bili","label":"bili","feeds":[
+            {"id":a,"title":"New A"},{"id":b,"title":"New B"}]},
+            {"id":"user/demo/category/watch","label":"Watch","feeds":[{"id":a}]}]);
+        deliver(Endpoint::Collections, folders.clone());
+        let wait_for_page = |app: &mut nsh_testing::Headless, key: &str| {
+            app.wait_until("automatic article download", Duration::from_secs(4), |s| {
+                s.commands().iter().any(|(_, cmd)| {
+                    matches!(cmd,nsh_core::Command::Native{name,args}
+                    if name.as_ref()=="stream" && args["change"]["action"]["id"]==key
+                    && args["change"]["action"]["initial"]==true)
+                })
+            })
+            .unwrap();
+        };
+        wait_for_page(&mut app, a);
+        assert_eq!(commands(&app, "stream").len(), 1);
+        deliver(
+            Endpoint::Stream(a.into(), false),
+            json!({"id":a,"items":[{"id":"one","title":"Auto A","unread":true}]}),
+        );
+        let row = "id:stories >> role:button[Auto A]";
+        app.wait_for(row).unwrap();
+        app.press(row).unwrap();
+        app.wait_for("标为未读").unwrap();
+        let mark = writes(&app).pop().unwrap();
+        emit("written", json!([mark.ticket, 1]));
+        wait_for_page(&mut app, b);
+        deliver(
+            Endpoint::Stream(b.into(), false),
+            json!({"id":b,"items":[{"id":"two","title":"Auto B","unread":true}]}),
+        );
+        app.wait_for("id:stories >> role:button[Auto B]").unwrap();
+        deliver(Endpoint::Collections, folders);
+        app.settle();
+        assert_eq!(commands(&app, "stream").len(), 2);
+        assert!(app.screen().matches(row).unwrap());
+        assert!(app.screen().layout("id:feedly-web").unwrap().is_none());
+        app.press("role:button[全部文章]").unwrap();
+        app.press("role:button[未读]").unwrap();
+        assert!(!app.screen().matches(row).unwrap());
+        assert!(
+            app.screen()
+                .matches("id:stories >> role:button[Auto B]")
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn newly_subscribed_sources_load_on_selection_even_during_a_mark_write() {
         // The first global page has no stories from either of the newly added sources.
         let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
@@ -1311,7 +1397,8 @@ mod tests {
                 Change::Manage {
                     action: Operation::LoadStream {
                         id: id.into(),
-                        unread_only
+                        unread_only,
+                        initial: false
                     }
                 }
             );

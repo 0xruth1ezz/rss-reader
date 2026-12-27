@@ -123,6 +123,22 @@ fn client(replies: Vec<String>) -> (Session, Requests) {
 }
 
 #[test]
+fn api_initial_sync_only_accepts_the_requested_source() {
+    let key = "feed/https://example.test/new?x=y&n=2";
+    let (api, calls) = client(vec![
+        who(),
+        ok(json!({"id":key,"items":[
+            {"id":"one","title":"New story","unread":true},
+            {"id":"other","unread":true,"origin":{"streamId":"feed/other"}}
+        ]})),
+    ]);
+    let entries = initial_articles(&api, "demo", key).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].title, "New story");
+    assert!(calls.lock().unwrap()[1].contains("streamId=feed%2Fhttps%3A%2F%2Fexample.test%2Fnew%3Fx%3Dy%26n%3D2&count=100&unreadOnly=false"));
+}
+
+#[test]
 fn native_session_downloads_pages_without_a_webview() {
     let id = "demo";
     let key = "feed/https://example.test/rss";

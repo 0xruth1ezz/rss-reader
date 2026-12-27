@@ -554,7 +554,42 @@ fn desktop_scope_and_folder_disclosure_keep_the_current_selection() {
 }
 
 #[test]
-fn unread_keyboard_navigation_resumes_at_the_removed_story() {
+fn initial_feed_queue_survives_restart_and_drops_removed_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("initial.sqlite");
+    let db = Library::open(&path).unwrap();
+    let sources = ["a", "b", "c"].map(|s| Feed {
+        remote: true,
+        key: format!("feed/https://example.test/{s}"),
+        ..Default::default()
+    });
+    db.sync("demo", &sources, &[]).unwrap();
+    let a = db.next_stream().unwrap().unwrap();
+    assert_eq!(a, sources[0].key);
+    // A failed request must not block the next feed, even after restarting.
+    drop(db);
+    let db = Library::open(&path).unwrap();
+    db.sync("demo", &sources[..2], &[]).unwrap();
+    let b = db.next_stream().unwrap().unwrap();
+    assert_eq!(b, sources[1].key);
+    db.save_initial_articles("demo", &b, &[]).unwrap();
+    db.sync("demo", &sources[..2], &[]).unwrap();
+    assert!(db.next_stream().unwrap().is_none());
+    db.0.execute(
+        "UPDATE initial_streams SET retry_at=0 WHERE source=?1",
+        [&a],
+    )
+    .unwrap();
+    assert_eq!(db.next_stream().unwrap().unwrap(), a);
+    db.finish_stream(&a).unwrap();
+    db.sync("demo", &sources, &[]).unwrap();
+    assert_eq!(db.next_stream().unwrap().unwrap(), sources[2].key);
+    db.forget().unwrap();
+    assert!(db.next_stream().unwrap().is_none());
+}
+
+#[test]
+fn opened_unread_stories_stay_until_switching_views() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("navigation.sqlite");
     let db = Library::open(&path).unwrap();
@@ -582,12 +617,35 @@ fn unread_keyboard_navigation_resumes_at_the_removed_story() {
             .unwrap();
     app.wait_for("Story 2").unwrap();
     app.press("仅未读").unwrap();
+    let second = "id:stories >> role:button[Story 2]";
+    let first = "id:stories >> role:button[Story 1]";
+    let before = app.screen().layout(second).unwrap().unwrap().bounds;
     app.press("Story 2").unwrap();
     app.wait_for("标为未读").unwrap();
+    assert_eq!(app.screen().layout(second).unwrap().unwrap().bounds, before);
     app.press_key("alt+down").unwrap();
     app.settle();
     assert_eq!(db.pending(false, true).unwrap(), ["1", "2"]);
     assert_eq!(db.list(&Filter::Unread, "").unwrap()[0].title, "Story 3");
+    assert!(app.screen().matches(second).unwrap());
+    assert!(app.screen().matches(first).unwrap());
+    app.press("role:button[已读]").unwrap();
+    app.press("role:button[仅未读]").unwrap();
+    assert!(!app.screen().matches(second).unwrap());
+    assert!(!app.screen().matches(first).unwrap());
+    app.press("role:button[未读]").unwrap();
+    let third = "id:stories >> role:button[Story 3]";
+    app.press(third).unwrap();
+    app.wait_for("标为未读").unwrap();
+    assert!(db.list(&Filter::Unread, "").unwrap().is_empty());
+    app.press("☆ 星标").unwrap();
+    app.wait_for("★ 已星标").unwrap();
+    assert!(app.screen().matches(third).unwrap());
+    app.press("role:button[Journal]").unwrap();
+    app.wait_for("暂无文章").unwrap();
+    app.press("role:button[未读]").unwrap();
+    app.wait_for("暂无文章").unwrap();
+    assert!(!app.screen().matches(third).unwrap());
 }
 
 #[test]

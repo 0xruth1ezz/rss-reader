@@ -152,8 +152,7 @@ export function Stories(p: { manage: (target: Management) => void; blocked: bool
     const i = rows().findIndex((row) => row.id === current?.id);
     let index = i < 0 ? 0 : Math.max(0, i + step);
     if (current && i < 0) {
-      // Opening a story removes it from Unread. Keep navigating from its
-      // position in the same (date, id) order as the database.
+      // If a filter or sync removed the selection, continue in database order.
       const next = rows().findIndex(
         (r) => r.time < current.time || (r.time === current.time && r.id < current.id),
       );

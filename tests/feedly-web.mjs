@@ -331,6 +331,22 @@ test("refresh only accepts an active feed or folder and encodes the ID", async (
   assert.equal(await manage("readStream", { id: key, days: 1, as_of: Date.now() }), 6);
 });
 
+test("initial sync requests only the verified feed page and checks the active user", async () => {
+  const { manage, net, window } = sources();
+  const paths = [];
+  net.GET = async (path) => {
+    paths.push(path);
+    return { id: key, items: [] };
+  };
+  assert.equal(await manage("loadStream", { id: key, initial: true }), 1);
+  assert.equal(await manage("loadStream", { id: origin, initial: true }), 5);
+  window.streets.getUserId = () => "another";
+  assert.equal(await manage("loadStream", { id: key, initial: true }), 3);
+  assert.deepEqual(paths, [
+    base + "streams/contents?streamId=" + encodeURIComponent(key) + "&count=100&unreadOnly=false",
+  ]);
+});
+
 test("stream reads use the requested folder and do not replace an outstanding mark", async () => {
   const { window, net, run, manage } = sources();
   const get = net.GET;

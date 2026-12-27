@@ -58,6 +58,9 @@ impl Session {
     pub fn manual(token: &str) -> Result<Self> {
         Ok(Self::new(Self::agent(), None, Tokens::access_only(token)?))
     }
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
     pub fn renewable(&self) -> bool {
         self.renewable
     }
