@@ -124,6 +124,7 @@ impl Default for Store {
                         "filter":a.filter.get(),"scope":a.scope.get(),"query":a.query.get(),"busy":a.busy.get(),
                         "status":a.status.get(),"adding":a.adding.get(),"editing":a.editing.get(),
                         "write":a.write.get(),"writeError":a.write_error.get(),
+                        "stream":a.stream.get(),"streamError":a.stream_error.get(),
                         "unreadSources":a.unread_sources.get(),"catalog":a.catalog.get(),"hits":a.hits.get(),"toolResult":a.tool_result.get(),
                         "legacy":a.db().legacy_marks().unwrap_or_default(),
                         "pending":a.db().has_pending().unwrap_or_default(),

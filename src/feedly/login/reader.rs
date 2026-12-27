@@ -74,6 +74,7 @@ impl Control {
         generation: u64,
         ticket: u64,
         job: Option<&web::Write>,
+        stream: bool,
     ) -> Result<()> {
         let controller = self.controller.borrow().clone().ok_or(E_FAIL)?;
         let weak = Rc::downgrade(self);
@@ -89,7 +90,14 @@ impl Control {
                 return Err(E_FAIL.into());
             }
             let script = if let Some(job) = job {
+                if job.is_stream() != stream {
+                    return Err(E_FAIL.into());
+                }
                 job.script().map_err(|_| E_FAIL)?
+            } else if stream {
+                format!(
+                    r#"(() => {{ const s = window[Symbol.for("NetNewsWire.currentStream")]; return s?.ticket === {ticket} && Number.isInteger(s.result) ? s.result : 6; }})()"#
+                )
             } else {
                 format!(
                     r#"(() => {{ const s = window[Symbol.for("NetNewsWire.currentWrite")]; if(s?.ticket !== {ticket} || !Number.isInteger(s.result)) return 6; if (s.result === 1 && s.details) return s.details; return s.result === 1 && Array.isArray(s.hits) ? s.hits.slice(0,40) : s.result; }})()"#

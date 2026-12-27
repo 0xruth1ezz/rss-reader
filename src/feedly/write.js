@@ -9,10 +9,11 @@ function write(job) {
     return 4;
   const app = window.streets;
   if (!app?.getUserId || !app.service) return 4;
-  const slot = Symbol.for("NetNewsWire.currentWrite");
+  const reading = job.change.kind === "manage" && job.change.action.op === "loadStream";
+  const slot = Symbol.for(reading ? "NetNewsWire.currentStream" : "NetNewsWire.currentWrite");
   const current = { ticket: job.ticket, result: 0 };
   window[slot] = current;
-  const until = Date.now() + (job.change.kind === "manage" ? 115000 : 25000);
+  const until = Date.now() + (!reading && job.change.kind === "manage" ? 115000 : 25000);
   function check() {
     if (app !== window.streets || app.getUserId() !== job.user) throw 3;
     if (Date.now() > until || window[slot] !== current || !location.pathname.startsWith("/i/")) throw 6;
@@ -156,7 +157,10 @@ function write(job) {
       checkStream();
       const result = decode(
         await net.GET(
-          "!{cloud}/v3/streams/contents?streamId=" + encodeURIComponent(id) + "&count=100&unreadOnly=false",
+          "!{cloud}/v3/streams/contents?streamId=" +
+            encodeURIComponent(id) +
+            "&count=100&unreadOnly=" +
+            (action.unread_only === true),
         ),
       );
       check();

@@ -338,6 +338,16 @@ export function WebDialog() {
     const timer = setInterval(() => web.command("poll", receipt), 450);
     cleanup(() => clearInterval(timer));
   });
+  // Keep the selected article stream independent from pending read/star writes.
+  const reading = computed(() => state().stream?.ticket);
+  effect(() => {
+    if (!reading()) return;
+    const job = untracked(state).stream;
+    if (!job) return;
+    web.command("stream", job);
+    const timer = setInterval(() => web.command("pollStream", [job.generation, job.ticket]), 450);
+    cleanup(() => clearInterval(timer));
+  });
   const notify = (key: keyof WebEvents) => (data: unknown) => send("webEvent", [key, data]);
   return (
     <View

@@ -55,7 +55,7 @@ impl State {
             user: self.db().account()?,
             change,
         };
-        anyhow::ensure!(job.valid(), "无法同步此 Feedly 操作");
+        anyhow::ensure!(!job.is_stream() && job.valid(), "无法同步此 Feedly 操作");
         self.ticket.set(ticket);
         self.write_error.set(String::new());
         let timeout = if matches!(job.change, Change::Manage { .. }) {
@@ -164,6 +164,8 @@ impl State {
     }
 
     pub(super) fn invalidate_page(self) {
+        self.stream.set(None);
+        self.stream_error.set(None);
         self.tool_result.set(None);
         self.verified.set(false);
         if self.write.with_untracked(Option::is_some) {
@@ -199,6 +201,9 @@ impl State {
 use feedly::sources::{ImportFeed, ImportGroup, Operation};
 impl State {
     pub fn manage(self, action: Operation) -> Result<()> {
+        if let Operation::LoadStream { id, .. } = action {
+            return self.load_stream(id);
+        }
         let user = self.db().account()?;
         anyhow::ensure!(action.valid(&user), "请检查订阅源、名称或文件夹");
         let generation = self.web_generation.get_untracked();

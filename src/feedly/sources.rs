@@ -208,6 +208,8 @@ pub enum Operation {
     },
     LoadStream {
         id: String,
+        #[serde(default)]
+        unread_only: bool,
     },
     ReadStream {
         id: String,
@@ -303,7 +305,7 @@ impl Operation {
             Self::Unfollow { keys } => keys_ok(keys),
             Self::Favorite { id, .. } | Self::Reorder { id, .. } => source(id) || folder(id),
             Self::RefreshCatalog | Self::Alphabetize | Self::ShowEmpty { .. } => true,
-            Self::LoadStream { id } => source(id) || folder(id),
+            Self::LoadStream { id, .. } => source(id) || folder(id),
             Self::ReadStream { id, days, .. } => {
                 (source(id) || folder(id)) && matches!(days, 0 | 1 | 7 | 30)
             }

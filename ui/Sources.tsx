@@ -646,7 +646,6 @@ export function Sources(p: { initial: Management; close: () => void }) {
                           const id = key();
                           p.close();
                           send("filter", { Feed: id });
-                          act({ op: "loadStream", id });
                         }}
                       />
                     </If>

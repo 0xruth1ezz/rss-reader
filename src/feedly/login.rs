@@ -150,11 +150,11 @@ impl NativeComponent for Login {
         if self.0.reader.is_none() {
             return;
         }
-        if name == "write" {
+        if matches!(name, "write" | "stream") {
             if let Ok(job) = serde_json::from_value::<web::Write>(arg.clone())
                 && self
                     .0
-                    .write_reader(job.generation, job.ticket, Some(&job))
+                    .write_reader(job.generation, job.ticket, Some(&job), name == "stream")
                     .is_err()
             {
                 self.0
@@ -163,9 +163,12 @@ impl NativeComponent for Login {
             }
             return;
         }
-        if name == "poll" {
+        if matches!(name, "poll" | "pollStream") {
             if let Ok((generation, ticket)) = serde_json::from_value::<(u64, u64)>(arg.clone())
-                && self.0.write_reader(generation, ticket, None).is_err()
+                && self
+                    .0
+                    .write_reader(generation, ticket, None, name == "pollStream")
+                    .is_err()
             {
                 self.0.cx.emit("written", serde_json::json!([ticket, 4]));
             }

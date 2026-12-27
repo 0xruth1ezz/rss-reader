@@ -122,7 +122,12 @@ function fixture() {
     });
     if (result) return result;
     await setImmediate();
-    const slot = window[Symbol.for("NetNewsWire.currentWrite")];
+    const slot =
+      window[
+        Symbol.for(
+          change.action?.op === "loadStream" ? "NetNewsWire.currentStream" : "NetNewsWire.currentWrite",
+        )
+      ];
     assert.equal(slot.ticket, job.ticket);
     return slot.result;
   }
@@ -324,6 +329,40 @@ test("refresh only accepts an active feed or folder and encodes the ID", async (
   assert.equal(await manage("loadStream", { id: key }), 1);
   assert.equal(counter, 1);
   assert.equal(await manage("readStream", { id: key, days: 1, as_of: Date.now() }), 6);
+});
+
+test("stream reads use the requested folder and do not replace an outstanding mark", async () => {
+  const { window, net, run, manage } = sources();
+  const get = net.GET;
+  const post = net.POST;
+  let complete;
+  const pause = new Promise((resolve) => {
+    complete = resolve;
+  });
+  net.POST = async (...args) => {
+    await pause;
+    return post(...args);
+  };
+  const pending = run(mark(false, true));
+  await setImmediate();
+  const write = window[Symbol.for("NetNewsWire.currentWrite")];
+  assert.equal(write.result, 0);
+  const requests = [];
+  net.GET = async (path) => {
+    if (!path.startsWith(base + "streams/contents?")) return get(path);
+    requests.push(path);
+    return { id: origin, items: [{ id: "one" }] };
+  };
+  assert.equal(await manage("loadStream", { id: origin, unread_only: true }), 1);
+  assert.deepEqual(requests, [
+    base + "streams/contents?streamId=" + encodeURIComponent(origin) + "&count=100&unreadOnly=true",
+  ]);
+  assert.equal(window[Symbol.for("NetNewsWire.currentWrite")], write);
+  complete();
+  await pending;
+  await setImmediate();
+  assert.equal(write.result, 1);
+  assert.equal(await manage("loadStream", { id: key }), 6);
 });
 
 test("exact folder selection requires at least one confirmed destination before removal", async () => {

@@ -142,6 +142,9 @@ export function Stories(p: { manage: (target: Management) => void; blocked: bool
   });
   let list!: ListRef;
   const feed = computed(currentFeed);
+  const streamId = () => folder() || (feed()?.remote ? feed()?.key : "") || "";
+  const loading = () => !!streamId() && state().stream?.change.action.id === streamId();
+  const loadError = () => (state().streamError?.[0] === streamId() ? state().streamError?.[1] : "");
   const unread = computed(() => rows().some((r) => !r.read));
   const go = (step: number) => {
     if (state().login || p.blocked) return;
@@ -217,10 +220,10 @@ export function Stories(p: { manage: (target: Management) => void; blocked: bool
             />
             <If when={!!folder() || !!feed()?.remote}>
               <Tool
-                label="更新文章"
+                label={loading() ? "加载中…" : "更新文章"}
                 compact
-                disabled={state().busy || !!state().write}
-                press={() => send("manage", { op: "loadStream", id: folder() || feed()?.key || "" })}
+                disabled={loading()}
+                press={() => send("manage", { op: "loadStream", id: streamId() })}
               />
             </If>
           </View>
@@ -239,11 +242,19 @@ export function Stories(p: { manage: (target: Management) => void; blocked: bool
             disabled={state().busy || !!state().write}
           />
         </If>
+        <If when={!!loadError()}>
+          <Text style={{ fontSize: 13, color: tone().error }}>{loadError()}</Text>
+        </If>
         <If when={!!feed()?.error}>
           <Text style={{ fontSize: 13, color: tone().error }}>{feed()?.error}</Text>
         </If>
       </View>
-      <If when={rows().length === 0}>
+      <If when={rows().length === 0 && loading()}>
+        <View style={{ paddingHorizontal: 18, paddingTop: 28 }}>
+          <Text style={{ fontSize: 14, color: tone().muted }}>正在从 Feedly 加载文章…</Text>
+        </View>
+      </If>
+      <If when={rows().length === 0 && !loading() && !loadError()}>
         <View style={{ paddingHorizontal: 18, paddingTop: 28, gap: 8 }}>
           <Text style={{ fontSize: 16, fontWeight: "600", color: tone().ink }}>暂无文章</Text>
           <Text style={{ fontSize: 14, lineHeight: 22, color: tone().muted }}>

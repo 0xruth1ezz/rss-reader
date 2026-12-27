@@ -36,6 +36,14 @@ pub struct Write {
 }
 
 impl Write {
+    pub fn is_stream(&self) -> bool {
+        matches!(
+            self.change,
+            Change::Manage {
+                action: Operation::LoadStream { .. }
+            }
+        )
+    }
     pub fn valid(&self) -> bool {
         if !user_id(&self.user) || self.ticket == 0 {
             return false;
@@ -120,7 +128,7 @@ pub enum Endpoint {
     Preferences,
     Counts,
     Collections,
-    Stream(String),
+    Stream(String, bool),
 }
 
 fn owner(id: &str) -> Option<&str> {
@@ -159,7 +167,12 @@ impl Endpoint {
                 {
                     return None;
                 }
-                Some(Self::Stream(stream.into_owned()))
+                let mut flags = u.query_pairs().filter(|(k, _)| k == "unreadOnly");
+                let unread_only = flags.next().is_some_and(|(_, v)| v == "true");
+                if flags.next().is_some() {
+                    return None;
+                }
+                Some(Self::Stream(stream.into_owned(), unread_only))
             }
             _ => None,
         }
@@ -183,6 +196,8 @@ pub struct Batch {
     pub counts: Option<Vec<(String, u32)>>,
     pub entries: Vec<(String, Article)>,
     pub stream_received: bool,
+    #[serde(default)]
+    pub stream_page: Option<(String, bool)>,
 }
 
 #[derive(Default)]
@@ -232,6 +247,7 @@ impl Collector {
             return Ok(None);
         }
         ensure!(bytes.len() <= MAX_BYTES, "Feedly 网页响应过大");
+        let mut stream_page = None;
         match endpoint {
             Endpoint::Profile => {
                 // Ignore all other fields, including account details.
@@ -297,8 +313,8 @@ impl Collector {
                 self.changed = true;
                 self.folders = Some((id.map(str::to_owned), parse_collections(&data)?));
             }
-            Endpoint::Stream(stream) => {
-                let data: Value = serde_json::from_slice(bytes)?;
+            Endpoint::Stream(stream, unread_only) => {
+                let mut data: Value = serde_json::from_slice(bytes)?;
                 ensure!(
                     data["id"].as_str().is_none_or(|v| v == stream),
                     "文章流标识不匹配"
@@ -311,22 +327,33 @@ impl Collector {
                 {
                     self.rejected = true;
                 }
-                let items = data["items"].as_array().context("缺少文章列表")?;
+                let items = data["items"].as_array_mut().context("缺少文章列表")?;
                 self.stream_received = true;
                 for item in items
-                    .iter()
+                    .iter_mut()
                     .take(100usize.saturating_sub(self.waiting.len()))
                 {
-                    let Some(key) = item["origin"]["streamId"].as_str() else {
+                    if unread_only && item.is_object() && item.get("unread").is_none() {
+                        item["unread"] = Value::Bool(true);
+                    }
+                    // Only an individual feed identifies the source without an origin.
+                    // Never infer a source for an aggregate stream or override an explicit origin.
+                    let Some(key) = item["origin"]["streamId"]
+                        .as_str()
+                        .or_else(|| stream.starts_with("feed/").then_some(stream.as_str()))
+                    else {
                         continue;
                     };
                     if !key.starts_with("feed/") || (stream.starts_with("feed/") && key != stream) {
                         continue;
                     }
-                    if let Ok(entry) = parse_article(key, item) {
+                    if let Ok(entry) = parse_article(key, item)
+                        && !entry.1.guid.is_empty()
+                    {
                         self.waiting.push(entry)
                     }
                 }
+                stream_page = Some((stream, unread_only));
             }
         }
         ensure!(!self.rejected, "网页账户发生变化");
@@ -361,6 +388,7 @@ impl Collector {
                 None
             },
             stream_received: std::mem::take(&mut self.stream_received),
+            stream_page,
             entries,
         }))
     }
@@ -386,7 +414,7 @@ mod tests {
     fn fixture() -> Batch {
         let mut c = Collector::default();
         assert!(
-            c.receive(2, Endpoint::Stream(STREAM.into()), ITEMS)
+            c.receive(2, Endpoint::Stream(STREAM.into(), false), ITEMS)
                 .unwrap()
                 .is_none()
         );
@@ -412,7 +440,7 @@ mod tests {
                 "GET",
                 "https://api.feedly.com/v3/streams/contents?streamId=user%2Fdemo%2Fcategory%2Fglobal.all"
             ),
-            Some(Endpoint::Stream(STREAM.into()))
+            Some(Endpoint::Stream(STREAM.into(), false))
         );
         assert!(reader(&all_page("demo").unwrap()));
         assert!(all_page("other/../login").is_none());
@@ -475,13 +503,13 @@ mod tests {
         assert!(
             c.receive(
                 3,
-                Endpoint::Stream("user/other/category/news".into()),
+                Endpoint::Stream("user/other/category/news".into(), false),
                 br#"{"items":[]}"#
             )
             .is_err()
         );
         assert!(
-            c.receive(3, Endpoint::Stream(STREAM.into()), ITEMS)
+            c.receive(3, Endpoint::Stream(STREAM.into(), false), ITEMS)
                 .unwrap()
                 .is_none()
         );
@@ -538,11 +566,15 @@ mod tests {
     }
 
     fn writes(app: &nsh_testing::Headless) -> Vec<Write> {
+        commands(app, "write")
+    }
+
+    fn commands(app: &nsh_testing::Headless, command: &str) -> Vec<Write> {
         app.screen()
             .commands()
             .iter()
             .filter_map(|(_, cmd)| match cmd {
-                nsh_core::Command::Native { name, args } if name.as_ref() == "write" => {
+                nsh_core::Command::Native { name, args } if name.as_ref() == command => {
                     Some(serde_json::from_value(args.clone()).unwrap())
                 }
                 _ => None,
@@ -1025,7 +1057,7 @@ mod tests {
             &serde_json::to_vec(&prefs).unwrap(),
         )
         .unwrap();
-        c.receive(2, Endpoint::Stream(STREAM.into()), ITEMS)
+        c.receive(2, Endpoint::Stream(STREAM.into(), false), ITEMS)
             .unwrap();
         let b = c
             .receive(
@@ -1227,6 +1259,142 @@ mod tests {
         app.settle();
         assert!(!app.screen().matches("id:add-dialog").unwrap());
         assert!(app.screen().layout("id:feedly-web").unwrap().is_none());
+    }
+
+    #[test]
+    fn newly_subscribed_sources_load_on_selection_even_during_a_mark_write() {
+        // The first global page has no stories from either of the newly added sources.
+        let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
+        app.set_viewport(size(px(1280.), px(840.))).unwrap();
+        app.wait_for("登录 Feedly").unwrap();
+        app.press("登录 Feedly").unwrap();
+        app.wait_for("登录 Feedly 账户").unwrap();
+        let node = app.screen().id("id:feedly-web").unwrap();
+        let host = app.engine().control();
+        let emit = |name: &str, data: Value| {
+            host.dispatch_event(
+                node,
+                nsh_core::EventKind::NativeEvent,
+                nsh_core::EventPayload::Native {
+                    name: name.into(),
+                    data,
+                },
+            )
+        };
+        let first = "feed/https://example.test/video/1?sort=new&lang=zh";
+        let second = "feed/https://example.test/video/2";
+        let group = "user/demo/category/bili";
+        let groups = json!([{"id":group,"label":"bili","feeds":[
+            {"id":first,"title":"Channel A"},{"id":second,"title":"Channel B"}
+        ]}]);
+        let counts = json!({"unreadcounts":[{"id":first,"count":2},{"id":second,"count":1}]});
+        let mut collector = Collector::default();
+        let mut deliver = |endpoint: Endpoint, data: Value| {
+            if let Some(batch) = collector
+                .receive(2, endpoint, &serde_json::to_vec(&data).unwrap())
+                .unwrap()
+            {
+                emit("batch", json!(batch));
+            }
+        };
+        emit("generation", json!(2));
+        deliver(Endpoint::Stream(STREAM.into(), false), json!({"items":[]}));
+        deliver(Endpoint::Counts, counts);
+        deliver(Endpoint::Collections, groups);
+        deliver(Endpoint::Profile, json!({"id":"demo"}));
+        app.wait_for("role:button[Channel A]").unwrap();
+        app.press("role:button[仅显示未读订阅源]").unwrap();
+        let stream = |app: &nsh_testing::Headless, id: &str, unread_only: bool| {
+            let job = commands(app, "stream").pop().unwrap();
+            assert_eq!(
+                job.change,
+                Change::Manage {
+                    action: Operation::LoadStream {
+                        id: id.into(),
+                        unread_only
+                    }
+                }
+            );
+            assert_eq!(job.generation, 2);
+            assert_eq!(job.user, "demo");
+            job.ticket
+        };
+        app.press("role:button[Channel A]").unwrap();
+        app.wait_for("正在从 Feedly 加载文章…").unwrap();
+        let a = stream(&app, first, false);
+        app.press("role:button[Channel A]").unwrap();
+        assert_eq!(commands(&app, "stream").len(), 1);
+        app.press("role:button[Channel B]").unwrap();
+        let b = stream(&app, second, false);
+        emit("written", json!([a, 2]));
+        emit("written", json!([b, 1]));
+        deliver(
+            Endpoint::Stream(first.into(), false),
+            json!({"id":first,"items":[
+                {"id":"a1","title":"Video A1","unread":true},
+                {"id":"a2","title":"Video A2","origin":{"streamId":first},"unread":true},
+                {"id":"bad","title":"Foreign","origin":{"streamId":second},"unread":true}
+            ]}),
+        );
+        app.settle();
+        assert!(app.screen().matches("正在从 Feedly 加载文章…").unwrap());
+        assert!(!app.screen().matches("Video A1").unwrap());
+        assert!(!app.screen().matches("Foreign").unwrap());
+        deliver(
+            Endpoint::Stream(second.into(), false),
+            json!({"id":second,"items":[]}),
+        );
+        app.settle();
+        let retry = stream(&app, second, true);
+        assert_ne!(retry, b);
+        emit("written", json!([retry, 2]));
+        app.wait_for("Feedly 文章加载失败，请重试").unwrap();
+        app.press("role:button[更新文章]").unwrap();
+        stream(&app, second, false);
+        deliver(
+            Endpoint::Stream(second.into(), false),
+            json!({"id":second,"items":[
+                {"id":"b1","title":"Video B","origin":{"streamId":second},"unread":true}
+            ]}),
+        );
+        app.wait_for("Video B").unwrap();
+        app.press("Video B").unwrap();
+        app.wait_for("标为未读").unwrap();
+        let mark = writes(&app).pop().unwrap();
+        assert!(matches!(mark.change, Change::Mark { .. }));
+        app.press("role:button[Channel A]").unwrap();
+        app.wait_for("Video A1").unwrap();
+        app.wait_for("Video A2").unwrap();
+        stream(&app, first, false);
+        app.press("role:button[bili]").unwrap();
+        stream(&app, group, false);
+        emit("written", json!([mark.ticket, 1]));
+        deliver(
+            Endpoint::Stream(group.into(), false),
+            json!({"id":group,"items":[
+                {"id":"b2","title":"Folder video","origin":{"streamId":second},"unread":true}
+            ]}),
+        );
+        app.wait_for("Folder video").unwrap();
+        assert!(!app.screen().matches("加载中…").unwrap());
+        assert!(app.screen().layout("id:feedly-web").unwrap().is_none());
+        app.press("role:button[仅未读]").unwrap();
+        stream(&app, group, true);
+        deliver(
+            Endpoint::Stream(group.into(), false),
+            json!({"id":group,"items":[]}),
+        );
+        app.settle();
+        assert!(app.screen().matches("加载中…").unwrap());
+        let url = "https://api.feedly.com/v3/streams/contents?streamId=user%2Fdemo%2Fcategory%2Fbili&count=100&unreadOnly=true";
+        deliver(
+            Endpoint::match_get(HOME, "GET", url).unwrap(),
+            json!({"id":group,"items":[
+                {"id":"a3","title":"New upload","origin":{"streamId":first}}
+            ]}),
+        );
+        app.wait_for("New upload").unwrap();
+        assert!(!app.screen().matches("加载中…").unwrap());
     }
 
     #[test]

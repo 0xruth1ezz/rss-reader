@@ -121,7 +121,11 @@ export function SourceMenu(p: {
         />
       </If>
       <If when={web()}>
-        <Item label="更新文章" disabled={locked()} run={() => send("manage", { op: "loadStream", id: id() })} />
+        <Item
+          label="更新文章"
+          disabled={state().stream?.change.action.id === id()}
+          run={() => send("manage", { op: "loadStream", id: id() })}
+        />
         <Item
           label="全部标为已读"
           disabled={locked()}

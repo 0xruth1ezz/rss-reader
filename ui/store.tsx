@@ -95,6 +95,8 @@ interface Model {
   web: boolean;
   webReady: boolean;
   write: { ticket: number; generation: number; change: { kind: "mark" | "subscription" | "manage" } } | null;
+  stream: { ticket: number; generation: number; change: { action: { id: string } } } | null;
+  streamError: [string, string] | null;
   writeError: string;
   pending: boolean;
   legacy: boolean;

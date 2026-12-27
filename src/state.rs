@@ -1,3 +1,4 @@
+mod streams;
 mod writes;
 use crate::{
     db::{Article, Feed, Filter, Library, ReadScope},
@@ -35,6 +36,8 @@ pub struct State {
     verified: Signal<bool>,
     ticket: Signal<u64>,
     pub write: Signal<Option<feedly::web::Write>>,
+    pub stream: Signal<Option<feedly::web::Write>>,
+    pub stream_error: Signal<Option<(String, String)>>,
     pub write_error: Signal<String>,
     pub web_notice: Signal<String>,
     web_generation: Signal<u64>,
@@ -79,6 +82,8 @@ impl State {
             verified: signal(false),
             ticket: signal(0),
             write: signal(None),
+            stream: signal(None),
+            stream_error: signal(None),
             write_error: signal(String::new()),
             web_notice: signal(status),
             web_generation: signal(0),
@@ -153,6 +158,7 @@ impl State {
         }
         self.scope.set(scope);
         self.search();
+        self.load_selected();
     }
     pub fn choose(self, filter: Filter) {
         match filter {
@@ -164,6 +170,7 @@ impl State {
         self.selection.set(None);
         self.query.set(String::new());
         self.search();
+        self.load_selected();
     }
     pub fn mark(self, ids: &[i64], star: bool, value: bool) {
         if let Err(e) = self.db().mark(ids, star, value) {
@@ -420,6 +427,7 @@ impl State {
             return;
         }
         self.verified.set(false);
+        self.stream.set(None);
         self.web_message("");
         self.web_load.update(|(id, user)| {
             *id += 1;
@@ -484,7 +492,13 @@ impl State {
             "written" => {
                 if let Ok((ticket, code)) = serde_json::from_value::<(u64, u8)>(event.data.clone())
                 {
-                    self.written(ticket, code);
+                    if self.stream.with_untracked(|s| s.as_ref().is_some_and(|j| j.ticket == ticket)) {
+                        if code != 1 {
+                            self.stream_failed(ticket, code);
+                        }
+                    } else {
+                        self.written(ticket, code);
+                    }
                 }
             }
             "expired" => {
@@ -537,6 +551,9 @@ impl State {
                 }
                 self.verified.set(true);
                 self.reload();
+                if let Some((id, unread_only)) = &batch.stream_page {
+                    self.received_stream(id, *unread_only, batch.entries.iter().any(|(_, a)| !a.read));
+                }
                 // If Feedly removed the selected feed or folder, don't leave its
                 // article open under a title that no longer exists.
                 if let Some(catalog) = &batch.catalog {
@@ -575,6 +592,7 @@ impl State {
                     self.refresh_web();
                 } else if new_page {
                     self.flush();
+                    self.load_selected();
                 }
             }
             _ => {}
