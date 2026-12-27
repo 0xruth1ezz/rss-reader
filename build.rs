@@ -19,10 +19,46 @@ fn pixel(x: f32, y: f32) -> [u8; 4] {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=ui");
+    println!("cargo:rerun-if-env-changed=NSH_TYPES");
+    if env::var_os("NSH_TYPES").is_some() {
+        // Emit the declarations that match the embedded runtime for tsc and editors.
+        let mut files = nsh_js::type_definitions(&[nsh_base::registry().into()]);
+        files.extend(nsh_bundler::type_definitions());
+        files.push((
+            "nsh/tokens.d.ts".into(),
+            nsh_bundler::tokens_declaration(&nsh_base::Theme::default().into_tokens()),
+        ));
+        files.push((
+            "nsh/translations.d.ts".into(),
+            nsh_bundler::translations_declaration(&Default::default()),
+        ));
+        let root = PathBuf::from("ui/.nsh");
+        for (path, contents) in files {
+            let path = root.join("types").join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        fs::write(root.join("tsconfig.json"), nsh_bundler::TSCONFIG_BASE).unwrap();
+    }
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("ui/App.tsx"),
+        ui_sets: vec![nsh_base::registry().into()],
+        minify: env::var("PROFILE").as_deref() == Ok("release"),
+        validate_output: true,
+        ..Default::default()
+    })
+    .unwrap_or_else(|err| panic!("{}", err.plain));
+    fs::write(dir.join("reader.js"), bundle.code).unwrap();
     let rgba: Vec<u8> = (0..64)
         .flat_map(|y| (0..64).flat_map(move |x| pixel(x as f32 + 0.5, y as f32 + 0.5)))
         .collect();
-    fs::write(dir.join("logo.rgba"), &rgba).unwrap();
+    let mut logo = png::Encoder::new(fs::File::create(dir.join("logo.png")).unwrap(), 64, 64);
+    logo.set_color(png::ColorType::Rgba);
+    logo.write_header()
+        .unwrap()
+        .write_image_data(&rgba)
+        .unwrap();
     if env::var("CARGO_CFG_TARGET_OS").unwrap() != "windows" {
         return;
     }

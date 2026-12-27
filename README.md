@@ -1,6 +1,6 @@
 # NetNewsWire · Windows
 
-[NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) 的非官方 Windows 移植，使用 Rust 重写阅读器逻辑和界面。应用采用 [longbridge/nsh](https://github.com/longbridge/nsh) 的 Win32、Direct2D 和 DirectWrite 后端。只提供本地订阅和 Feedly 两种来源。项目与 NetNewsWire、Feedly 官方均无隶属关系。
+[NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) 的非官方 Windows 移植，界面使用 nsh TSX 编写，阅读器逻辑使用 Rust 实现。应用采用 [longbridge/nsh](https://github.com/longbridge/nsh) 的 Win32、Direct2D 和 DirectWrite 后端。只提供本地订阅和 Feedly 两种来源。项目与 NetNewsWire、Feedly 官方均无隶属关系。
 
 ## 开始使用
 
@@ -10,6 +10,7 @@
 2. 选择「添加订阅」，输入 RSS、Atom、JSON Feed 或支持自动发现的网站地址。可以输入文件夹名称，或稍后在文章列表上方编辑。
 3. 用「导入 OPML」批量添加本地订阅。导入会请求文件中的订阅网址，请使用可信的 OPML。导出保存本地订阅和文件夹，不包含文章、阅读状态或 Feedly 数据。
 4. 从侧栏选择「今天」「未读」「星标」、账户、文件夹或单个订阅。搜索作用于当前列表的来源、标题和正文。「全部已读」只影响当前列表，执行前显示数量并要求确认。
+5. 拖动左边的分隔线调整订阅栏和列表，拖动右边的分隔线调整列表和正文。也可以点击「设置栏宽」，选中任意一栏，输入精确宽度后点击「应用栏宽」。应用会记住栏宽，窗口放大时多出的空间留给正文。点击底部「恢复栏宽」可返回默认布局。
 
 本地订阅在启动时刷新，阅读器打开时每 15 分钟自动刷新。支持 HTTP 条件请求和离线缓存。单次下载上限为 8 MiB，每个订阅源单次最多处理 1,000 条。取消订阅会移除该源在本机的全部文章，包括星标文章。
 
@@ -19,9 +20,10 @@
 | --- | --- |
 | Ctrl + N | 添加本地订阅 |
 | Ctrl + R | 刷新本地订阅和已连接的 Feedly 账户 |
+| Ctrl + Shift + L | 设置栏宽 |
 | Alt + ↑ / ↓ | 上一篇 / 下一篇 |
 
-## Feedly 网页阅读（0.4.0 实验功能）
+## Feedly 网页阅读（实验功能）
 
 从侧栏选择「登录 Feedly」，在 WebView2 中确认是 Feedly 官网后登录。网页自行处理密码、验证码和登录会话。无需配置 OAuth，也无需输入访问令牌。若第三方身份提供商拒绝嵌入式登录，可能无法完成验证。
 
@@ -84,7 +86,7 @@
 
 ## 从源码构建
 
-安装 [Rust 稳定版](https://rustup.rs/)（1.97 或更新版本）、Visual Studio 2022 或更新的 C++ 桌面开发工具和 Windows SDK。建议在 x64 Native Tools Command Prompt 或 Developer PowerShell 中使用 MSVC 工具链。
+安装 [Rust 稳定版](https://rustup.rs/)（1.97 或更新版本）、Visual Studio 2022 或更新的 C++ 桌面开发工具、Windows SDK 和 [LLVM](https://releases.llvm.org/)（QuickJS 的 bindgen 需要 libclang，可将 `LIBCLANG_PATH` 指向 LLVM 的 `bin` 目录）。建议在 x64 Native Tools Command Prompt 或 Developer PowerShell 中使用 MSVC 工具链。
 
 ```powershell
 cargo build --locked --release --target x86_64-pc-windows-msvc
@@ -92,6 +94,14 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 ```
 
 MSVC 版本静态链接 WebView2 Loader。使用 LLVM-MinGW 交叉编译的便携版依赖同目录下的 Microsoft x64 WebView2Loader.dll。两者都需要安装 WebView2 Runtime 才能使用网页阅读或 OAuth 登录。
+
+构建脚本使用与运行时版本一致的 nsh-bundler 打包 `ui/App.tsx` 及其依赖。便携包内已嵌入界面，运行时无需 Node.js。开发时如需补全和独立类型检查，可以生成声明并使用 TypeScript 5.9 检查。
+
+```powershell
+$env:NSH_TYPES = "1"
+cargo test --locked --no-run
+npx --yes --package=typescript@5.9.3 tsc -p ui
+```
 
 ## 测试
 
@@ -104,7 +114,8 @@ Rust 测试使用临时数据库、本机 HTTP 测试源和 nsh Headless 驱动�
 
 ## 实现与来源
 
-- `src/ui.rs` 定义三栏视图、工具栏、原生正文和登录弹窗。
+- `ui/App.tsx` 定义窗口和可调三栏布局。`ui/Sidebar.tsx`、`ui/Reading.tsx`、`ui/Dialogs.tsx` 和 `ui/Controls.tsx` 定义界面组件。`ui/theme.tsx` 管理浅色与深色主题。
+- `ui/store.tsx` 与 `src/ui.rs` 连接 TSX 视图和 Rust 状态。仅内置的应用界面可以使用此接口，Feedly 网页没有访问权限。
 - `src/state.rs` 协调界面、异步网络操作、OPML 和刷新。
 - `src/db.rs` 保存订阅、文章和待确认的状态更新。
 - `src/local.rs` 处理订阅发现、解析、正文过滤和 OPML。

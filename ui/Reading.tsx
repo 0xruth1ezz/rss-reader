@@ -1,0 +1,284 @@
+import { computed, effect, keymap, List, type ListRef, Scroll, type ScrollRef, signal, Text, View } from "nsh";
+import { TextView } from "nsh/base";
+import { article, feeds, rows, send, state, type Summary } from "./store";
+import { bar, focus, font, line, tone } from "./theme";
+import { Field, Tool } from "./Controls";
+
+function currentFeed() {
+  const f = state().filter;
+  if (typeof f === "object" && "Feed" in f) return feeds().find((s) => s.key === f.Feed);
+}
+function heading() {
+  const f = state().filter;
+  if (typeof f === "string") return { All: "全部文章", Today: "今天", Unread: "未读", Starred: "星标" }[f];
+  if ("Account" in f) return f.Account ? "Feedly" : "本地订阅";
+  if ("Folder" in f) return f.Folder[1];
+  return currentFeed()?.name ?? "文章";
+}
+function Story(p: { item: Summary }) {
+  const current = () => article()?.id === p.item.id;
+  return (
+    <View
+      role="button"
+      accessibilityLabel={p.item.title}
+      accessibilityState={{ selected: current() }}
+      onPress={() => send("select", p.item.id)}
+      focusVisibleStyle={focus()}
+      style={{
+        borderLeftWidth: 3,
+        borderBottomWidth: 1,
+        borderColor: tone().rule,
+        borderLeftColor: current() ? tone().accent : tone().sheet,
+        backgroundColor: current() ? tone().paper : tone().sheet,
+        paddingLeft: 14,
+        paddingRight: 16,
+        paddingVertical: 14,
+        gap: 5,
+        cursor: "pointer",
+      }}
+      hoverStyle={{ backgroundColor: tone().hover }}
+      activeStyle={{ backgroundColor: tone().pressed }}
+    >
+      <View style={{ ...line, gap: 7 }}>
+        <If when={!p.item.read}>
+          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: tone().accent }} />
+        </If>
+        <Text
+          style={{
+            flex: 1,
+            fontWeight: "600",
+            fontSize: 13,
+            numberOfLines: 1,
+            color: current() ? tone().accent : tone().muted,
+          }}
+        >
+          {p.item.source}
+        </Text>
+        <If when={p.item.star}>
+          <Text style={{ color: tone().accent, fontSize: 14 }}>★</Text>
+        </If>
+        <Text
+          style={{ fontSize: 13, fontFamily: font.figures, width: 42, textAlign: "right", color: tone().muted }}
+        >
+          {p.item.date}
+        </Text>
+      </View>
+      <Text
+        style={{
+          fontSize: 16,
+          lineHeight: 23,
+          fontWeight: p.item.read && !current() ? "400" : "700",
+          color: tone().ink,
+          numberOfLines: 2,
+        }}
+      >
+        {p.item.title}
+      </Text>
+      <If when={!!p.item.body}>
+        <Text style={{ fontSize: 13, lineHeight: 20, color: tone().muted, numberOfLines: 1 }}>
+          {p.item.body}
+        </Text>
+      </If>
+    </View>
+  );
+}
+
+export function Stories() {
+  let list!: ListRef;
+  const feed = computed(currentFeed);
+  const unread = computed(() => rows().some((r) => !r.read));
+  const go = (step: number) => {
+    if (state().login) return;
+    const i = rows().findIndex((row) => row.id === article()?.id);
+    const index = i < 0 ? 0 : Math.max(0, i + step);
+    if (rows()[index]) {
+      send("select", rows()[index].id);
+      list.scrollToIndex({ index, viewPosition: 0.5, animated: false });
+    }
+  };
+  keymap.bind("alt+up", () => go(-1));
+  keymap.bind("alt+down", () => go(1));
+  const selection = computed(() => JSON.stringify([state().filter, state().query]));
+  effect(() => {
+    selection();
+    list?.scrollToOffset({ offset: 0, animated: false });
+  });
+  return (
+    <View testID="stories" style={{ flex: 1, backgroundColor: tone().sheet }}>
+      <View style={bar(12)}>
+        <Text style={{ flex: 1, fontWeight: "700", fontSize: 18, numberOfLines: 1, color: tone().ink }}>
+          {heading()}
+        </Text>
+        <Text style={{ fontFamily: font.figures, fontSize: 14, color: tone().muted }}>{rows().length}</Text>
+        <Tool label="全部已读" compact press={() => send("all")} disabled={!unread()} />
+      </View>
+      <View
+        style={{
+          paddingHorizontal: 14,
+          paddingVertical: 14,
+          borderBottomWidth: 1,
+          borderColor: tone().edge,
+          gap: 8,
+        }}
+      >
+        <View style={line}>
+          <Field value={state().query} placeholder="搜索标题、来源和正文" change={(s) => send("query", s)} />
+        </View>
+        <If when={!!feed() && !feed()?.remote}>
+          <View style={{ ...line, gap: 6 }}>
+            <Tool compact label="编辑" press={() => send("edit", feed()!.key)} />
+            <Tool compact label="取消订阅" press={() => send("remove", feed()!.key)} disabled={state().busy} />
+          </View>
+        </If>
+        <If when={feed()?.remote && state().connected}>
+          <Tool
+            label="从 Feedly 文件夹移除"
+            press={() => send("remove", feed()!.key)}
+            disabled={state().busy}
+          />
+        </If>
+        <If when={!!feed()?.error}>
+          <Text style={{ fontSize: 13, color: tone().error }}>{feed()?.error}</Text>
+        </If>
+      </View>
+      <If when={rows().length === 0}>
+        <View style={{ paddingHorizontal: 18, paddingTop: 28, gap: 8 }}>
+          <Text style={{ fontSize: 16, fontWeight: "600", color: tone().ink }}>暂无文章</Text>
+          <Text style={{ fontSize: 14, lineHeight: 22, color: tone().muted }}>
+            {state().query
+              ? "试试更短的关键词。"
+              : feeds().length
+                ? "刷新订阅或切换列表。"
+                : "添加订阅后，文章会显示在这里。"}
+          </Text>
+        </View>
+      </If>
+      <List
+        ref={list}
+        style={{ flex: 1 }}
+        each={rows()}
+        keyExtractor={(item) => String(item.id)}
+        estimatedItemSize={112}
+      >
+        {(item) => <Story item={item()} />}
+      </List>
+    </View>
+  );
+}
+
+function Start() {
+  const empty = () => feeds().length === 0;
+  return (
+    <View style={{ flex: 1, justifyContent: "center", paddingHorizontal: 28 }}>
+      <View
+        style={{
+          width: "100%",
+          maxWidth: 420,
+          alignSelf: "center",
+          paddingTop: 18,
+          borderTopWidth: 2,
+          borderColor: tone().strong,
+          gap: 16,
+        }}
+      >
+        <Text style={{ fontSize: 30, fontWeight: "700", color: tone().ink }}>
+          {empty() ? "开始阅读" : "选择一篇文章"}
+        </Text>
+        <Text style={{ fontSize: 15, lineHeight: 25, color: tone().muted }}>
+          {empty()
+            ? "输入网站地址，或从 OPML 文件导入已有订阅。"
+            : "从左侧列表打开文章。按 Alt + ↑ 或 Alt + ↓ 切换上一篇和下一篇。"}
+        </Text>
+        <If when={empty()}>
+          <View style={{ ...line, gap: 12 }}>
+            <Tool label="添加订阅" primary press={() => send("begin", false)} />
+            <Tool label="导入订阅" outline press={() => send("opml", true)} disabled={state().busy} />
+          </View>
+        </If>
+      </View>
+    </View>
+  );
+}
+
+export function Reading() {
+  let page!: ScrollRef;
+  const zoom = signal(18);
+  const id = computed(() => article()?.id);
+  effect(() => {
+    id();
+    page?.scrollTo({ y: 0, animated: false });
+  });
+  const body = () => ({
+    fontFamily: font.prose,
+    fontSize: zoom(),
+    lineHeight: zoom() * 1.75,
+    color: tone().body,
+  });
+  return (
+    <View testID="reading" style={{ flex: 1, backgroundColor: tone().paper }}>
+      <If when={!article()}>
+        <Start />
+      </If>
+      <If when={!!article()}>
+        <View style={{ ...bar(10), gap: 2 }}>
+          <Tool
+            compact
+            label={article()?.star ? "★ 已星标" : "☆ 星标"}
+            selected={article()?.star}
+            press={() => send("star")}
+          />
+          <Tool compact label={article()?.read ? "标为未读" : "标为已读"} press={() => send("read")} />
+          <View style={{ flex: 1 }} />
+          <Tool
+            compact
+            label="A−"
+            hint="缩小字号"
+            disabled={zoom() <= 13}
+            press={() => zoom.update((v) => Math.max(13, v - 1))}
+          />
+          <Tool
+            compact
+            label="A＋"
+            hint="放大字号"
+            disabled={zoom() >= 30}
+            press={() => zoom.update((v) => Math.min(30, v + 1))}
+          />
+          <Tool compact label="原文 ↗" disabled={!article()?.url} press={() => send("open", article()!.url)} />
+        </View>
+        <Scroll ref={page} style={{ flex: 1 }}>
+          <View
+            style={{
+              width: "100%",
+              maxWidth: 792,
+              alignSelf: "center",
+              paddingHorizontal: 32,
+              paddingVertical: 36,
+              gap: 22,
+            }}
+          >
+            <View style={{ borderBottomWidth: 2, borderColor: tone().strong, paddingBottom: 22, gap: 12 }}>
+              <Text style={{ fontSize: 15, fontWeight: "600", color: tone().accent }}>{article()?.source}</Text>
+              <Text style={{ fontSize: 29, lineHeight: 41, fontWeight: "700", color: tone().ink }}>
+                {article()?.title}
+              </Text>
+              <Text style={{ fontSize: 13, lineHeight: 21, color: tone().muted }}>
+                {[article()?.byline, article()?.date].filter(Boolean).join("    ·    ")}
+              </Text>
+            </View>
+            <If when={!!article()?.html}>
+              <TextView
+                html={article()?.html}
+                selectable
+                onLinkPress={({ url }) => send("open", url)}
+                style={{ ...body(), gap: 14 }}
+              />
+            </If>
+            <If when={!article()?.html}>
+              <Text style={body()}>{article()?.body || "订阅源未提供正文。"}</Text>
+            </If>
+          </View>
+        </Scroll>
+      </If>
+    </View>
+  );
+}

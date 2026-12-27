@@ -270,36 +270,36 @@ fn marks_and_subscriptions_are_native_writes() {
     assert_eq!(body(2), json!([{"id":key}]));
 }
 
-use nsh_core::{
-    element::desktop::window,
-    prelude::{IntoElement, component, px, size},
-};
+use nsh_core::prelude::{px, size};
 
-#[component]
-fn ReaderWithSession() -> impl IntoElement {
-    window().id("main").content(||{
-        let key="feed/https://example.test/rss";
-        let account=ok(json!({"id":"demo"}));
-        let (api,_)=client(vec![
-            account.clone(),ok(json!([{"label":"News","feeds":[{"id":key,"title":"Journal"}]}])),
-            ok(json!({"items":[{"id":"one","title":"Offline copy","origin":{"streamId":key},"unread":true}]})),
-            account,response("401 Unauthorized","Content-Type: application/json","{}"),
-        ]);
-        let db=Library::open(std::path::Path::new(":memory:")).unwrap();
-        let state=crate::state::State::new(db);
-        state.login.set(true);
-        state.connect(api);
-        crate::ui::layout(state)
-    })
+pub(crate) fn setup(name: &str, state: crate::state::State) {
+    match name {
+        "session" => session_fixture(state),
+        "oauth" => oauth_fixture(state),
+        _ => panic!("unknown fixture"),
+    }
+}
+
+fn session_fixture(state: crate::state::State) {
+    let key = "feed/https://example.test/rss";
+    let account = ok(json!({"id":"demo"}));
+    let (api, _) = client(vec![
+        account.clone(),
+        ok(json!([{"label":"News","feeds":[{"id":key,"title":"Journal"}]}])),
+        ok(
+            json!({"items":[{"id":"one","title":"Offline copy","origin":{"streamId":key},"unread":true}]}),
+        ),
+        account,
+        response("401 Unauthorized", "Content-Type: application/json", "{}"),
+    ]);
+
+    state.login.set(true);
+    state.connect(api);
 }
 
 #[test]
 fn expired_session_returns_to_native_controls_and_keeps_the_article() {
-    let mut app =
-        nsh_testing::Headless::start(nsh_engine::EngineConfig::new(nsh_engine::Root::of::<
-            ReaderWithSession,
-        >()))
-        .unwrap();
+    let mut app = nsh_testing::Headless::start(crate::ui::engine("session")).unwrap();
     app.set_viewport(size(px(1260.), px(820.))).unwrap();
     app.wait_for("已连接 Feedly，已同步最近 1 篇文章").unwrap();
     app.press("Offline copy").unwrap();
@@ -643,40 +643,42 @@ fn access_only_does_not_attempt_to_renew() {
     assert!(calls.lock().unwrap().is_empty());
 }
 
-#[component]
-fn ReaderWithOAuthGrant() -> impl IntoElement {
-    window().id("main").content(|| {
-        let key="feed/https://example.test/sample.xml";
-        let folders=ok(json!([{"label":"Group","feeds":[{"id":key,"title":"Sample"}]}]));
-        let stories=ok(json!({"items":[{"id":"one","title":"Native story","origin":{"streamId":key},"unread":true}]}));
-        let (http,_)=transport(vec![
-            ok(json!({"access_token":"original","refresh_token":"first-refresh","expires_in":3600,"id":"demo"})),
-            who(),folders.clone(),stories.clone(),who(),
-            // The next manual sync sees an expired token, renews, verifies the
-            // account, then uploads a queued read mark.
-            denied(),ok(json!({"access_token":"replacement","expires_in":3600})),
-            who(),folders,stories,who(),who(),ok(json!({"success":true})),
-        ]);
-        let (flow,state)=flow_and_state();
-        let callback=Url::parse(&format!("{CALLBACK}?state={state}&code=synthetic")).unwrap();
-        let grant=flow.finish(&callback).unwrap();
-        let db=Library::open(std::path::Path::new(":memory:")).unwrap();
-        let reader=crate::state::State::new(db);
-        reader.login.set(true);
-        reader.authorize(async move {
-            nsh_core::prelude::blocking(move||grant.redeem(http)).await?
-        });
-        crate::ui::layout(reader)
-    })
+fn oauth_fixture(reader: crate::state::State) {
+    let key = "feed/https://example.test/sample.xml";
+    let folders = ok(json!([{"label":"Group","feeds":[{"id":key,"title":"Sample"}]}]));
+    let stories = ok(
+        json!({"items":[{"id":"one","title":"Native story","origin":{"streamId":key},"unread":true}]}),
+    );
+    let (http, _) = transport(vec![
+        ok(
+            json!({"access_token":"original","refresh_token":"first-refresh","expires_in":3600,"id":"demo"}),
+        ),
+        who(),
+        folders.clone(),
+        stories.clone(),
+        who(),
+        // The next manual sync sees an expired token, renews, verifies the
+        // account, then uploads a queued read mark.
+        denied(),
+        ok(json!({"access_token":"replacement","expires_in":3600})),
+        who(),
+        folders,
+        stories,
+        who(),
+        who(),
+        ok(json!({"success":true})),
+    ]);
+    let (flow, state) = flow_and_state();
+    let callback = Url::parse(&format!("{CALLBACK}?state={state}&code=synthetic")).unwrap();
+    let grant = flow.finish(&callback).unwrap();
+
+    reader.login.set(true);
+    reader.authorize(async move { nsh_core::prelude::blocking(move || grant.redeem(http)).await? });
 }
 
 #[test]
 fn oauth_sync_recovers_from_expiry_in_the_reader() {
-    let mut app =
-        nsh_testing::Headless::start(nsh_engine::EngineConfig::new(nsh_engine::Root::of::<
-            ReaderWithOAuthGrant,
-        >()))
-        .unwrap();
+    let mut app = nsh_testing::Headless::start(crate::ui::engine("oauth")).unwrap();
     app.set_viewport(size(px(1260.), px(820.))).unwrap();
     app.wait_for("已连接 Feedly，已同步最近 1 篇文章").unwrap();
     app.wait_for("已连接 · 自动续期").unwrap();

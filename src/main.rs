@@ -22,8 +22,9 @@ fn main() -> impl std::process::Termination {
         feedly::WEB_COMPONENT,
         std::rc::Rc::new(feedly::login::create_reader),
     );
+    platform::set_ui_sets(ui::sets());
     platform::run_app(
-        platform::AppSource::Rust(platform::Root::of::<ui::App>()),
+        platform::AppSource::Bundle(ui::bundle()),
         platform::AppOptions {
             components,
             title: "NetNewsWire · Windows".into(),

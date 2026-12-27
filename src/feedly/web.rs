@@ -386,11 +386,7 @@ mod tests {
 
     #[test]
     fn login_minimize_read_reopen_and_disconnect() {
-        let mut app =
-            nsh_testing::Headless::start(nsh_engine::EngineConfig::new(nsh_engine::Root::of::<
-                crate::ui::App,
-            >()))
-            .unwrap();
+        let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
         app.set_viewport(size(px(1260.), px(820.))).unwrap();
         app.wait_for("登录 Feedly").unwrap();
         app.press("登录 Feedly").unwrap();

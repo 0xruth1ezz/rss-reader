@@ -13,7 +13,7 @@ use url::Url;
 #[cfg(windows)]
 pub mod login;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 mod oauth;
 mod session;
@@ -21,7 +21,9 @@ pub mod web;
 use session::Response;
 pub use session::Session;
 
+#[cfg(windows)]
 pub const WEB_COMPONENT: &str = "reader/FeedlyWeb";
+#[cfg(windows)]
 pub const LOGIN_COMPONENT: &str = "reader/FeedlySignIn";
 
 pub fn registration_available() -> bool {

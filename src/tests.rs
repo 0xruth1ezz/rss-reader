@@ -174,13 +174,9 @@ fn discovers_then_revalidates() {
 
 #[test]
 fn desktop_reading_flow() {
-    let mut app =
-        nsh_testing::Headless::start(nsh_engine::EngineConfig::new(nsh_engine::Root::of::<
-            crate::ui::App,
-        >()))
-        .unwrap();
-    app.set_viewport(size(px(1260.), px(820.))).unwrap();
+    let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
     app.wait_for("开始阅读").unwrap();
+    app.set_viewport(size(px(1260.), px(820.))).unwrap();
     app.press("role:button[添加订阅]").unwrap();
     app.type_text("text:输入网站或订阅源网址", &server(vec![("200 OK", RSS)]))
         .unwrap();
@@ -261,13 +257,9 @@ fn native_document_only_keeps_safe_content() {
 
 #[test]
 fn desktop_manage_subscription() {
-    let mut app =
-        nsh_testing::Headless::start(nsh_engine::EngineConfig::new(nsh_engine::Root::of::<
-            crate::ui::App,
-        >()))
-        .unwrap();
-    app.set_viewport(size(px(980.), px(580.))).unwrap();
+    let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
     app.wait_for("开始阅读").unwrap();
+    app.set_viewport(size(px(980.), px(580.))).unwrap();
     app.press("role:button[添加订阅]").unwrap();
     app.type_text("text:输入网站或订阅源网址", &server(vec![("200 OK", RSS)]))
         .unwrap();
@@ -289,4 +281,121 @@ fn desktop_manage_subscription() {
     app.on_dialog(|_| nsh_testing::DialogAnswer::Press("移除".into()));
     app.press("取消订阅").unwrap();
     app.wait_for("开始阅读").unwrap();
+}
+
+#[test]
+fn pane_widths_survive_reopening_and_reject_invalid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("layout.sqlite");
+    let db = Library::open(&path).unwrap();
+    assert_eq!(db.widths(), [228, 338]);
+    db.save_widths(288, 420).unwrap();
+    assert!(db.save_widths(160, 420).is_err());
+    assert!(db.save_widths(300, 761).is_err());
+    drop(db);
+    assert_eq!(Library::open(&path).unwrap().widths(), [288, 420]);
+}
+
+#[test]
+fn readers_can_resize_each_pane_and_restore_the_defaults() {
+    use nsh_core::prelude::point;
+    let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
+    app.wait_for("开始阅读").unwrap();
+    app.set_viewport(size(px(1440.), px(800.))).unwrap();
+    let widths = |app: &nsh_testing::Headless| {
+        ["id:sidebar", "id:stories", "id:reading"].map(|id| {
+            app.screen()
+                .layout(id)
+                .unwrap()
+                .unwrap()
+                .bounds
+                .size
+                .width
+                .0
+                .round() as i32
+        })
+    };
+    let initial = widths(&app);
+    assert_eq!(initial, [228, 338, 872]);
+    app.drag(
+        "role:adjustable[调整栏宽] >> nth=0",
+        point(px(36.), px(0.)),
+        Default::default(),
+    )
+    .unwrap();
+    let left = widths(&app);
+    assert!(left[0] > initial[0] && left[1] < initial[1], "{left:?}");
+    app.drag(
+        "role:adjustable[调整栏宽] >> nth=1",
+        point(px(140.), px(0.)),
+        Default::default(),
+    )
+    .unwrap();
+    let right = widths(&app);
+    assert!(right[1] > left[1] && right[2] < left[2], "{right:?}");
+    app.set_viewport(size(px(980.), px(580.))).unwrap();
+    let small = widths(&app);
+    assert!(
+        small[0] >= 190 && small[1] >= 264 && small[2] >= 356,
+        "{small:?}"
+    );
+    assert!(small.iter().sum::<i32>() <= 980);
+    app.set_viewport(size(px(1440.), px(800.))).unwrap();
+    app.press("恢复栏宽").unwrap();
+    assert_eq!(widths(&app), initial);
+}
+
+#[test]
+fn precise_pane_widths_from_the_keyboard() {
+    let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
+    app.wait_for("开始阅读").unwrap();
+    app.set_viewport(size(px(1280.), px(800.))).unwrap();
+    for (label, id, w) in [
+        ("订阅栏", "sidebar", 248),
+        ("文章列表", "stories", 362),
+        ("正文", "reading", 580),
+    ] {
+        app.press_key("ctrl+shift+l").unwrap();
+        app.wait_for("应用栏宽").unwrap();
+        app.press(&format!("role:button[{label}]")).unwrap();
+        let input = "label:宽度";
+        app.clear(input).unwrap();
+        app.type_text(input, &w.to_string()).unwrap();
+        app.press("应用栏宽").unwrap();
+        let width = app
+            .screen()
+            .layout(&format!("id:{id}"))
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .width;
+        assert_eq!(width, px(w as f32));
+    }
+}
+
+#[test]
+fn desktop_focus_and_width_validation() {
+    let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
+    app.wait_for("开始阅读").unwrap();
+    app.set_viewport(size(px(980.), px(580.))).unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("添加本地订阅").unwrap();
+    app.press("取消").unwrap();
+    app.press("设置栏宽").unwrap();
+    app.wait_for("应用栏宽").unwrap();
+    app.clear("label:宽度").unwrap();
+    app.type_text("label:宽度", "800").unwrap();
+    assert!(!app.screen().enabled("role:button[应用栏宽]").unwrap());
+    app.press("取消").unwrap();
+    let width = app
+        .screen()
+        .layout("id:sidebar")
+        .unwrap()
+        .unwrap()
+        .bounds
+        .size
+        .width;
+    assert_eq!(width, px(228.));
 }

@@ -28,7 +28,7 @@ pub struct Article {
     pub read: bool,
     pub star: bool,
 }
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Filter {
     #[default]
     All,
@@ -46,6 +46,8 @@ impl Library {
         let c = Connection::open(file)?;
         c.execute_batch("PRAGMA foreign_keys=ON;
         PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS pane_widths (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), sidebar INTEGER NOT NULL, stories INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS feeds (
             key TEXT PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL, remote INTEGER NOT NULL,
             error TEXT DEFAULT '', etag TEXT DEFAULT '', modified TEXT DEFAULT '');
@@ -65,6 +67,29 @@ impl Library {
                 coalesce(m.read,a.read) AS read, coalesce(m.star,a.star) AS star
             FROM articles a LEFT JOIN web_marks m ON m.id=a.id AND EXISTS (SELECT 1 FROM web_reader);")?;
         Ok(Self(c))
+    }
+    // The reading pane receives the remainder, including any window resize.
+    pub fn widths(&self) -> [u32; 2] {
+        self.0
+            .query_row(
+                "SELECT sidebar,stories FROM pane_widths WHERE singleton=1",
+                [],
+                |row| Ok([row.get(0)?, row.get(1)?]),
+            )
+            .ok()
+            .filter(|&[left, middle]| Self::valid_widths(left, middle))
+            .unwrap_or([228, 338])
+    }
+    fn valid_widths(left: u32, middle: u32) -> bool {
+        (190..=480).contains(&left) && (264..=760).contains(&middle)
+    }
+    pub fn save_widths(&self, left: u32, middle: u32) -> Result<()> {
+        ensure!(Self::valid_widths(left, middle), "栏宽不在可用范围内");
+        self.0.execute(
+            "INSERT OR REPLACE INTO pane_widths VALUES(1,?,?)",
+            params![left, middle],
+        )?;
+        Ok(())
     }
     pub fn feeds(&self) -> Result<Vec<Feed>> {
         let mut s = self.0.prepare(

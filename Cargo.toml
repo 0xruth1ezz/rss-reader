@@ -1,11 +1,19 @@
 [package]
 name = "netnewswire-windows"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.97"
 publish = false
 
+[build-dependencies]
+nsh-core = { version = "=0.11.1", features = ["declarations"] }
+nsh-js = { version = "=0.11.1", default-features = false }
+png = "0.18"
+nsh-bundler = "=0.11.1"
+nsh-base = { version = "=0.11.1", default-features = false }
+
 [dependencies]
+nsh-engine = { version = "=0.11.1", default-features = false, features = ["js-core"] }
 nsh-core = "=0.11.1"
 nsh-base = { version = "=0.11.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +35,7 @@ scraper = { version = "0.24", default-features = false }
 [target.'cfg(windows)'.dependencies]
 directories = "6"
 webview2-com = "=0.39.1"
-nsh-platform-windows = { version = "=0.11.1", default-features = false }
+nsh-platform-windows = { version = "=0.11.1", default-features = false, features = ["js"] }
 
 [profile.release]
 opt-level = 1
@@ -36,7 +44,6 @@ strip = true
 [dev-dependencies]
 tempfile = "3"
 nsh-testing = { version = "=0.11.1", default-features = false, features = ["live"] }
-nsh-engine = { version = "=0.11.1", default-features = false }
 
 [profile.dev]
 debug = 0

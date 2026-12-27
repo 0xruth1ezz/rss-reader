@@ -23,16 +23,13 @@ pub struct State {
     pub busy: Signal<bool>,
     pub login: Signal<bool>,
     pub web: Signal<bool>,
-    pub web_ref: ElementRef,
+    pub web_load: Signal<(u64, String)>,
     pub web_ready: Signal<bool>,
     pub web_notice: Signal<String>,
     web_generation: Signal<u64>,
     web_attempt: Signal<u64>,
     pub remote_add: Signal<bool>,
     session: Signal<Option<feedly::Session>>,
-    pub list: ElementRef,
-    pub page: ElementRef,
-    pub zoom: Signal<i32>,
 }
 impl State {
     pub fn new(db: Library) -> Self {
@@ -52,16 +49,13 @@ impl State {
             busy: signal(false),
             login: signal(false),
             web: signal(false),
-            web_ref: element_ref(),
+            web_load: signal((0, String::new())),
             web_ready: signal(false),
             web_notice: signal(String::new()),
             web_generation: signal(0),
             web_attempt: signal(0),
             remote_add: signal(false),
             session: signal_with(None, SignalEquals::Never),
-            list: element_ref(),
-            page: element_ref(),
-            zoom: signal(17),
         };
         a.reload();
         set_interval(Duration::from_secs(900), move || {
@@ -74,7 +68,7 @@ impl State {
         }
         a
     }
-    fn db(self) -> Rc<Library> {
+    pub(crate) fn db(self) -> Rc<Library> {
         self.db.get_untracked()
     }
     pub fn run(self, task: impl Future<Output = Result<()>> + 'static) {
@@ -110,7 +104,6 @@ impl State {
         self.selection.set(None);
         self.query.set(String::new());
         self.search();
-        self.list.scroll_to_offset(px(0.), false);
     }
     pub fn mark(self, ids: &[i64], star: bool, value: bool) {
         if let Err(e) = self.db().mark(ids, star, value) {
@@ -126,23 +119,6 @@ impl State {
             if !read {
                 self.mark(&[id], false, true)
             }
-            self.page.scroll_to_offset(px(0.), false);
-        }
-    }
-    pub fn move_by(self, step: isize) {
-        let current = self.selection.with_untracked(|a| a.as_ref().map(|i| i.id));
-        let target = self.rows.with_untracked(|rows| {
-            let i = rows
-                .iter()
-                .position(|a| Some(a.id) == current)
-                .map(|i| i.saturating_add_signed(step))
-                .unwrap_or(0);
-            rows.get(i).map(|a| (i, a.id))
-        });
-        if let Some((i, id)) = target {
-            self.select(id);
-            self.list
-                .scroll_to_index(i as u32, percentage(0.5), px(0.), false)
         }
     }
     pub fn begin(self, enabled: bool) {
@@ -331,7 +307,10 @@ impl State {
             return;
         }
         self.web_message("正在通过 Feedly 网页载入全部订阅的近期文章…");
-        self.web_ref.command("all", account.into());
+        self.web_load.update(|(id, user)| {
+            *id += 1;
+            *user = account;
+        });
         self.web_attempt.update(|n| *n += 1);
         let attempt = self.web_attempt.get_untracked();
         self.owner.run(move || {

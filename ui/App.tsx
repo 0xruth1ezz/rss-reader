@@ -1,0 +1,125 @@
+import { keymap, mount, signal, Text, untracked, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { send, state } from "./store";
+import { Sidebar } from "./Sidebar";
+import { Stories, Reading } from "./Reading";
+import { AddBar, WebDialog, ApiDialog } from "./Dialogs";
+import { line, tone } from "./theme";
+import { Tool } from "./Controls";
+
+import { WidthEditor, dividerWidth, minimum, maximum, clamp } from "./Widths";
+
+function Workspace() {
+  // Read only once. Subscribing the window factory to every model change
+  // would replace the native WebView and drop its InPrivate session.
+  const initial = untracked(state);
+  if (initial.fatal) return <Text>{initial.fatal}</Text>;
+  // Persist the two independent dimensions. The page absorbs window resizing.
+  const widths = signal(initial.widths);
+  const measured = [...initial.widths, 0];
+  const settings = signal<number[] | null>(null);
+  const configure = () => {
+    if (!state().login && !settings()) settings.set(measured.slice());
+  };
+  function resize(sizes: number[]) {
+    const pair: [number, number] = [
+      clamp(sizes[0], minimum[0], maximum[0]),
+      clamp(sizes[1], minimum[1], maximum[1]),
+    ];
+    widths.set(pair);
+    send("resize", pair);
+  }
+  keymap.bind("ctrl+shift+l", configure);
+  keymap.bind("ctrl+n", () => {
+    if (!settings() && !state().login) send("begin", false);
+  });
+  keymap.bind("ctrl+r", () => {
+    if (!settings() && !state().login && !state().busy) send("refresh");
+  });
+  return (
+    <View style={{ flex: 1, backgroundColor: tone().paper }}>
+      <If when={state().adding}>
+        <AddBar />
+      </If>
+      <View style={{ flex: 1 }}>
+        <ResizablePanelGroup
+          axis="horizontal"
+          handleAccessibilityLabel="调整栏宽"
+          handleStyle={{ width: dividerWidth, backgroundColor: tone().edge }}
+          handleThumbStyle={{ backgroundColor: tone().accent }}
+          handleThumbClass="h-10 w-[3px] opacity-0 group-hover:opacity-60 group-focus-visible:opacity-100 group-active:opacity-100"
+          onResize={({ sizes }) => resize(sizes)}
+        >
+          <ResizablePanel size={widths()[0]} minSize={minimum[0]} maxSize={maximum[0]}>
+            <View
+              style={{ flex: 1 }}
+              onLayout={({ bounds }) => {
+                measured[0] = Math.round(bounds.size.width);
+              }}
+            >
+              <Sidebar />
+            </View>
+          </ResizablePanel>
+          <ResizablePanel size={widths()[1]} minSize={minimum[1]} maxSize={maximum[1]}>
+            <View
+              style={{ flex: 1 }}
+              onLayout={({ bounds }) => {
+                measured[1] = Math.round(bounds.size.width);
+              }}
+            >
+              <Stories />
+            </View>
+          </ResizablePanel>
+          <ResizablePanel minSize={minimum[2]}>
+            <View
+              style={{ flex: 1 }}
+              onLayout={({ bounds }) => {
+                measured[2] = Math.round(bounds.size.width);
+              }}
+            >
+              <Reading />
+            </View>
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      </View>
+      <View
+        style={{
+          ...line,
+          height: 38,
+          paddingHorizontal: 12,
+          backgroundColor: tone().inset,
+          borderTopWidth: 1,
+          borderColor: tone().edge,
+          gap: 12,
+        }}
+      >
+        <Text style={{ flex: 1, fontSize: 13, color: tone().body, numberOfLines: 1 }}>{state().status}</Text>
+        <Text style={{ fontSize: 12, color: tone().muted }}>拖动分隔线调整栏宽</Text>
+        <Tool label="设置栏宽" compact press={configure} />
+        <Tool label="恢复栏宽" compact press={() => resize([228, 338])} />
+      </View>
+      <If when={!!settings()}>
+        <WidthEditor current={settings()!} apply={resize} close={() => settings.set(null)} />
+      </If>
+      <If when={state().login && !state().web}>
+        <ApiDialog />
+      </If>
+      <If when={state().web}>
+        <WebDialog />
+      </If>
+    </View>
+  );
+}
+
+mount(() => (
+  <Window
+    id="main"
+    defaultSize={{ width: 1260, height: 820 }}
+    minSize={{ width: 980, height: 580 }}
+    title="NetNewsWire · Windows"
+    restoreBounds
+  >
+    {Workspace}
+  </Window>
+));
