@@ -804,8 +804,7 @@ fn login_dialog(a: State) -> AnyElement {
         )
         .child(action("取消", false, move || a.login.set(false)))
         .child(confirm);
-    let notice =
-        "确认后将关闭登录窗口。阅读器仅在内存中使用 Feedly Cookie，同步文章并提交已读和星标更改。";
+    let notice = "确认后，阅读器只在内存中使用会话，同步文章并提交已读和星标更改。Feedly 可能另需 API 授权。";
     let panel = view()
         .h(percentage(0.92))
         .w(percentage(0.78))
@@ -816,6 +815,24 @@ fn login_dialog(a: State) -> AnyElement {
         .child(header)
         .child(login)
         .child(text(notice).text_color(DIM).text_size(px(13.)))
+        .child(when(
+            move || !message.with(String::is_empty),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(action("导入 OPML 到本地", false, move || {
+                        a.login.set(false);
+                        a.opml(true);
+                    }))
+                    .child(
+                        text("仅导入订阅，不会与 Feedly 同步。")
+                            .text_size(px(12.))
+                            .text_color(DIM),
+                    )
+            },
+        ))
         .child(actions);
     nsh_base::dialog()
         .auto_focus(false)

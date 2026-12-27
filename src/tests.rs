@@ -196,6 +196,7 @@ fn desktop_reading_flow() {
     app.wait_for("登录完成，允许同步").unwrap();
     app.press("登录完成，允许同步").unwrap();
     app.wait_for("请先完成登录并返回 feedly.com").unwrap();
+    app.wait_for("导入 OPML 到本地").unwrap();
     app.press("取消").unwrap();
     app.wait_for("Reading test").unwrap();
 }

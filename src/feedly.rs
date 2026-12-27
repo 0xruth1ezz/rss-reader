@@ -47,6 +47,57 @@ fn in_api_scope(domain: &str, path: &str, secure: bool) -> bool {
     secure && matches!(domain, "feedly.com" | ".feedly.com") && matches!(path, "/" | "/v3" | "/v3/")
 }
 
+// Do not transfer browser-only state (including anti-bot cookies) to the
+// native client. A UI login marker does not establish the API user's identity.
+#[derive(Default)]
+struct LoginCheck {
+    seen: bool,
+    marker: bool,
+    candidate: bool,
+    rejected_scope: bool,
+}
+
+impl LoginCheck {
+    fn consider(&mut self, name: &str, domain: &str, path: &str, secure: bool) -> bool {
+        self.seen = true;
+        if !matches!(domain, "feedly.com" | ".feedly.com") {
+            self.rejected_scope = true;
+            return false;
+        }
+        if name == "feedly.authed" {
+            self.marker = true;
+            return false;
+        }
+        if matches!(name, "g_state" | "cf_clearance")
+            || ["intercom-", "mp_", "__cf", "_cf", "_ga", "_gcl_"]
+                .iter()
+                .any(|p| name.starts_with(p))
+        {
+            return false;
+        }
+        if !in_api_scope(domain, path, secure) {
+            self.rejected_scope = true;
+            return false;
+        }
+        self.candidate = true;
+        true
+    }
+
+    fn failure(&self) -> &'static str {
+        if !self.seen {
+            "WebView2 未返回适用于 Feedly API 的 Cookie。可取消并导入 OPML。"
+        } else if self.candidate {
+            "Feedly 会话已过期或格式不受支持，未发出同步请求。"
+        } else if self.rejected_scope {
+            "没有符合 Feedly API 域名、路径和安全要求的会话，未发出同步请求。"
+        } else if self.marker {
+            "已检测到网页登录标记，但缺少 API 授权。可导入 OPML 在本地阅读。"
+        } else {
+            "只检测到浏览器辅助数据。请先完成 Feedly 登录。"
+        }
+    }
+}
+
 enum Request<'a> {
     Profile,
     Collections,
@@ -167,6 +218,19 @@ impl Session {
         };
         let mut response = response.map_err(|_| anyhow!("连接 Feedly 失败，请检查网络后重试"))?;
         let code = response.status().as_u16();
+        if code == 401 {
+            // Interpret only the documented error, never relay a response body
+            // or an authentication challenge to the UI or logs.
+            if let Ok(body) = response
+                .body_mut()
+                .with_config()
+                .limit(16 * 1024)
+                .read_to_vec()
+                && let Ok(data) = serde_json::from_slice::<Value>(&body)
+            {
+                check_token_requirement(&data)?;
+            }
+        }
         check_status(code)?;
         if write && code == 204 {
             return Ok(Value::Null);
@@ -192,6 +256,9 @@ impl Session {
                 .as_u64()
                 .or_else(|| code.as_str()?.parse().ok())
                 .context("Feedly 未确认操作")?;
+            if err == 401 {
+                check_token_requirement(&data)?;
+            }
             if matches!(err, 401 | 403) {
                 check_status(err as u16)?
             }
@@ -205,13 +272,24 @@ impl Session {
     }
 }
 
+fn check_token_requirement(data: &Value) -> Result<()> {
+    if data["errorMessage"].as_str().is_some_and(|s| {
+        s.trim()
+            .eq_ignore_ascii_case("must provide authorization token")
+    }) {
+        return Err(AuthRequired(
+            "Feedly API 要求授权令牌（401），仅靠网页 Cookie 无法同步。可导入 OPML 在本地阅读。",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn check_status(status: u16) -> Result<()> {
     match status {
         200..=299 => Ok(()),
-        300..=399 | 401 => Err(AuthRequired(
-            "Feedly 未接受登录会话，请重新登录。仅凭 Cookie 可能无法访问 API",
-        )
-        .into()),
+        300..=399 => Err(AuthRequired("Feedly API 返回重定向，已停止同步。").into()),
+        401 => Err(AuthRequired("Feedly API 未接受当前会话（401）。本地数据已保留。").into()),
         403 => Err(AuthRequired("Feedly 拒绝访问（403），请检查账户的 API 权限").into()),
         429 => bail!("Feedly 请求过多，请稍后重试"),
         _ => bail!("Feedly 请求失败（HTTP {status}）"),

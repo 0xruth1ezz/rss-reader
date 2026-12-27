@@ -1,7 +1,7 @@
 //! The only WebView in the application is this short-lived nsh login control.
 //! Use a separate InPrivate profile. The browser never has access to native
 //! commands and never passes credentials through the UI's JSON event channel.
-use super::{Session, at_feedly};
+use super::{LoginCheck, Session, at_feedly};
 use nsh_platform_windows::{
     ComponentContext, FocusDirection, NativeComponent, WindowPlacement,
     windows::{
@@ -104,7 +104,8 @@ impl NativeComponent for Login {
     fn set_prop(&mut self, _: &str, _: Option<&Value>) {}
     fn command(&mut self, name: &str, _: &Value) {
         if name == "authorize" && !self.0.requesting.replace(true) && self.0.authorize().is_err() {
-            self.0.error("请先在 Feedly 页面完成登录");
+            self.0
+                .error("无法启动 WebView2 会话检查。请确认登录页已载入。");
         }
     }
 }
@@ -288,7 +289,9 @@ impl Control {
             )?;
             self.place(&controller, true)?;
             self.controller.replace(Some(controller));
-            web.Navigate(w!("https://feedly.com/i/login"))
+            // This is the sign-in link published on feedly.com/news-reader.
+            // /i/login expects a return from the identity provider.
+            web.Navigate(w!("https://feedly.com/i/back?gate=%2Fnews-reader"))
         }
     }
 
@@ -312,13 +315,29 @@ impl Control {
                 let Some(c) = weak.upgrade() else {
                     return Ok(());
                 };
-                if status.is_err() || !source(&web).is_ok_and(|s| at_feedly(&s)) {
+                if status.is_err() {
+                    c.error("WebView2 无法读取此次登录会话，未发出同步请求。");
+                    return Ok(());
+                }
+                if !source(&web).is_ok_and(|s| at_feedly(&s)) {
                     c.error("登录页面已变化，请返回 Feedly 再确认");
                     return Ok(());
                 }
-                let Some(session) = list.and_then(|l| client_for_login(&l).ok()) else {
-                    c.error("没有可用于 Feedly API 的登录会话");
+                let Some(list) = list else {
+                    c.error("WebView2 未提供会话列表，未发出同步请求。");
                     return Ok(());
+                };
+                let mut check = LoginCheck::default();
+                let session = match client_for_login(&list, &mut check) {
+                    Ok(Some(session)) => session,
+                    Ok(None) => {
+                        c.error(check.failure());
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        c.error("WebView2 读取会话属性失败，未发出同步请求。");
+                        return Ok(());
+                    }
                 };
                 // Close the browser before the engine can start a sync.
                 let Some(controller) = c.controller.take() else {
@@ -340,7 +359,10 @@ impl Control {
     }
 }
 
-fn client_for_login(list: &ICoreWebView2CookieList) -> Result<Session> {
+fn client_for_login(
+    list: &ICoreWebView2CookieList,
+    check: &mut LoginCheck,
+) -> Result<Option<Session>> {
     let session = Session::fresh();
     let mut count = 0;
     // SAFETY: the list is returned for exactly one HTTPS API origin in the
@@ -356,7 +378,9 @@ fn client_for_login(list: &ICoreWebView2CookieList) -> Result<Session> {
             let path = take_pwstr(p);
             let mut secure = BOOL::default();
             item.IsSecure(&mut secure)?;
-            if !super::in_api_scope(&domain, &path, secure.as_bool()) {
+            item.Name(&mut p)?;
+            let name = take_pwstr(p);
+            if !check.consider(&name, &domain, &path, secure.as_bool()) {
                 continue;
             }
             let mut transient = BOOL::default();
@@ -368,14 +392,12 @@ fn client_for_login(list: &ICoreWebView2CookieList) -> Result<Session> {
                 item.Expires(&mut expires)?;
                 Some(expires as i64 - chrono::Utc::now().timestamp())
             };
-            item.Name(&mut p)?;
-            let name = take_pwstr(p);
             item.Value(&mut p)?;
             session.accept(&name, &take_pwstr(p), age);
         }
     }
     if session.0.cookie_jar_lock().iter().next().is_none() {
-        return Err(E_FAIL.into());
+        return Ok(None);
     }
-    Ok(session)
+    Ok(Some(session))
 }

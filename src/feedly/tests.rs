@@ -301,3 +301,70 @@ fn expired_session_returns_to_native_controls_and_keeps_the_article() {
     app.press("星标").unwrap();
     app.wait_for("Offline copy").unwrap();
 }
+
+#[test]
+fn browser_markers_and_auxiliary_cookies_never_enter_the_client() {
+    let mut check = LoginCheck::default();
+    assert!(check.failure().contains("未返回"));
+    for name in [
+        "intercom-device-id-test",
+        "cf_clearance",
+        "__cf_bm",
+        "g_state",
+        "mp_synthetic_mixpanel",
+        "_ga",
+    ] {
+        assert!(!check.consider(name, ".feedly.com", "/", true));
+    }
+    assert!(check.failure().contains("辅助数据"));
+    for secure in [false, true] {
+        assert!(!check.consider("feedly.authed", "feedly.com", "/", secure));
+    }
+    assert!(check.failure().contains("网页登录标记"));
+    assert!(!check.candidate);
+}
+
+#[test]
+fn bad_scope_and_unusable_values_have_different_messages() {
+    let mut check = LoginCheck::default();
+    assert!(!check.consider("test", "feedly.com", "/", false));
+    assert!(!check.consider("test", "feedly.com", "/i", true));
+    assert!(!check.consider("test", "example.test", "/", true));
+    assert!(check.failure().contains("安全要求"));
+    assert!(check.consider("test", "feedly.com", "/v3/", true));
+    assert!(check.failure().contains("已过期"));
+}
+
+#[test]
+fn token_required_reports_the_cause_without_echoing_response_fields() {
+    let data = json!({"errorCode":"401","errorMessage":"must provide authorization token","details":"PRIVATE_TEST"});
+    for reply in [
+        response(
+            "401 Unauthorized",
+            "Content-Type: application/json",
+            &data.to_string(),
+        ),
+        ok(data),
+    ] {
+        let (api, requests) = client(vec![reply]);
+        let error = profile(&api).unwrap_err();
+        assert!(error.is::<AuthRequired>());
+        let display = error.to_string();
+        assert!(display.contains("授权令牌") && display.contains("401"));
+        assert!(!display.contains("PRIVATE_TEST"));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+    for text in [
+        "<html>PRIVATE_TEST</html>",
+        r#"{"errorMessage":"PRIVATE_TEST"}"#,
+    ] {
+        let (api, _) = client(vec![response(
+            "401 Unauthorized",
+            "Content-Type: application/json",
+            text,
+        )]);
+        let error = profile(&api).unwrap_err().to_string();
+        assert!(error.contains("401"));
+        assert!(!error.contains("PRIVATE_TEST") && !error.contains("授权令牌"));
+    }
+}
