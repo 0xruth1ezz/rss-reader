@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "netnewswire-windows"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1638,6 +1638,7 @@ dependencies = [
  "roxmltree",
  "rusqlite",
  "scraper",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

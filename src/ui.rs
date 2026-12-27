@@ -88,7 +88,11 @@ pub(crate) fn layout(a: State) -> AnyElement {
                 .child(middle(a))
                 .child(reader(a)),
         )
-        .child(when(move || a.login.get(), move || login_dialog(a)))
+        .child(when(
+            move || a.login.get() && !a.web.get(),
+            move || login_dialog(a),
+        ))
+        .child(when(move || a.web.get(), move || web_reader(a)))
         .child(
             view()
                 .h(px(30.))
@@ -316,7 +320,27 @@ fn sidebar(a: State) -> AnyElement {
                 if remote {
                     let connected = a.connected();
                     let mut actions = view().pl_2().pt_1();
-                    if connected {
+                    if a.web.get() {
+                        actions = actions
+                            .child(
+                                text(if a.web_ready.get() {
+                                    "网页阅读 · 标记仅本机"
+                                } else {
+                                    "网页需要登录"
+                                })
+                                .text_size(px(12.))
+                                .text_color(DIM)
+                                .px_2()
+                                .py_1(),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(action("打开网页", false, move || a.open_web()))
+                                    .child(action("断开", false, move || a.disconnect())),
+                            );
+                    } else if connected {
                         let status = if a.renewable() {
                             "已连接 · 自动续期"
                         } else {
@@ -344,14 +368,16 @@ fn sidebar(a: State) -> AnyElement {
                                 }
                             }));
                     } else {
-                        actions = actions.child(action("登录 Feedly", false, move || {
-                            if !a.busy.get_untracked() {
-                                a.begin(false);
-                                a.login.set(true);
-                            } else {
-                                a.status.set("请等待当前操作完成后再登录".into())
-                            }
-                        }));
+                        actions = actions
+                            .child(action("登录 Feedly", true, move || a.open_web()))
+                            .child(action("API 登录", false, move || {
+                                if !a.busy.get_untracked() {
+                                    a.begin(false);
+                                    a.login.set(true);
+                                } else {
+                                    a.status.set("请等待当前操作完成后再登录".into())
+                                }
+                            }));
                     }
                     if a.cached() {
                         actions = actions.child(action("清除 Feedly 缓存", false, move || {
@@ -756,6 +782,44 @@ fn reader(a: State) -> AnyElement {
                 )
                 .into_element()
         }))
+        .into_element()
+}
+
+// Keep the native node mounted. Hiding its overlay makes nsh clip the HWND
+// and call SetIsVisible(false) without disposing the private browser session.
+fn web_reader(a: State) -> AnyElement {
+    let site = signal("正在连接 Feedly…".to_string());
+    view()
+        .absolute().inset_0().z_index(10)
+        .style_when(move || !a.login.get(), |s| s.invisible().pointer_events(PointerEvents::None))
+        .items_center().justify_center().bg(rgba(0x10172688))
+        .child(view().w(percentage(0.86)).h(percentage(0.93))
+            .rounded(px(10.)).p_4().bg(BG).gap_2()
+            .child(view().flex_row().items_center().gap_2()
+                .child(text("Feedly 网页阅读 · 实验功能").font_weight(FontWeight::SEMIBOLD).text_color(INK))
+                .child(text(move || site.get()).text_size(px(13.)).text_color(DIM).flex_1().number_of_lines(1))
+                .child(when(move || a.web_ready.get(), move || {
+                    action("返回阅读器", true, move || a.login.set(false))
+                }))
+                .child(action("重新载入", false, move || {
+                    a.web_notice.set("正在重新载入 Feedly…".into());
+                    a.web_ref.command("home", serde_json::Value::Null);
+                }))
+                .child(action("断开连接", false, move || a.disconnect())))
+            .child(native(feedly::WEB_COMPONENT)
+                .test_id("feedly-web")
+                .element_ref(&a.web_ref)
+                .flex_1().focusable(move || a.login.get())
+                .on_native_event(move |event: &NativeEvent| {
+                    if &*event.name == "origin" {
+                        site.set(event.data.as_str().unwrap_or_default().to_owned());
+                    } else {
+                        a.web_event(event);
+                    }
+                }))
+            .child(text(move || a.web_notice.get()).text_size(px(13.)).text_color(BLUE).number_of_lines(2))
+            .child(text("网页在本次运行期间保持登录。仅导入网页加载的订阅和文章，原生阅读标记不会回写。")
+                .text_size(px(12.)).text_color(DIM).number_of_lines(2)))
         .into_element()
 }
 

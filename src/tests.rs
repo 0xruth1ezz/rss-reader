@@ -192,7 +192,7 @@ fn desktop_reading_flow() {
     app.wait_for("★ 已星标").unwrap();
     app.press("标为未读").unwrap();
     app.wait_for("标为已读").unwrap();
-    app.press("登录 Feedly").unwrap();
+    app.press("API 登录").unwrap();
     if crate::feedly::registration_available() {
         app.press("使用访问令牌").unwrap();
     }

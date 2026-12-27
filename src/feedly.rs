@@ -1,5 +1,5 @@
-//! The only transport for Feedly data is a native HTTP agent. No browser, JS,
-//! SQLite handle or UI event is needed to send a request.
+//! Feedly API mode uses the native HTTP client. Web reading mode only
+//! accepts data loaded by the official reader in its own WebView2.
 use crate::{
     db::{Article, Feed, Library},
     local,
@@ -17,9 +17,11 @@ mod tests;
 
 mod oauth;
 mod session;
+pub mod web;
 use session::Response;
 pub use session::Session;
 
+pub const WEB_COMPONENT: &str = "reader/FeedlyWeb";
 pub const LOGIN_COMPONENT: &str = "reader/FeedlySignIn";
 
 pub fn registration_available() -> bool {
@@ -205,8 +207,7 @@ struct Snapshot {
     entries: Vec<(String, Article)>,
 }
 
-fn download(api: &Session, id: &str) -> Result<Snapshot> {
-    let data = api.request(Request::Collections)?;
+fn parse_collections(data: &Value) -> Result<Vec<Feed>> {
     let mut feeds = vec![];
     let mut keys = HashSet::new();
     for folder in data.as_array().context("Feedly 订阅信息不完整")? {
@@ -227,6 +228,53 @@ fn download(api: &Session, id: &str) -> Result<Snapshot> {
             });
         }
     }
+    Ok(feeds)
+}
+
+fn parse_article(key: &str, item: &Value) -> Result<(String, Article)> {
+    let link = item["alternate"][0]["href"]
+        .as_str()
+        .or_else(|| item["canonicalUrl"].as_str())
+        .and_then(|s| local::web_url(s).ok())
+        .map(String::from)
+        .unwrap_or_default();
+    let raw = item["content"]["content"]
+        .as_str()
+        .or_else(|| item["summary"]["content"].as_str())
+        .unwrap_or_default();
+    let raw = &raw[..raw.floor_char_boundary(96_000.min(raw.len()))];
+    let guid = item["id"].as_str().context("文章没有标识符")?;
+    Ok((
+        key.to_string(),
+        Article {
+            guid: guid.to_owned(),
+            title: local::plain(item["title"].as_str().unwrap_or("无标题")),
+            body: local::plain(raw),
+            html: local::document(raw, &link),
+            url: link,
+            byline: item["author"].as_str().unwrap_or_default().into(),
+            date: item["published"]
+                .as_i64()
+                .or_else(|| item["crawled"].as_i64())
+                .unwrap_or_default()
+                / 1000,
+            read: !item["unread"].as_bool().context("缺少已读状态")?,
+            star: item["tags"].as_array().is_some_and(|tags| {
+                tags.iter().any(|tag| {
+                    tag["id"]
+                        .as_str()
+                        .is_some_and(|s| s.ends_with("/tag/global.saved"))
+                })
+            }),
+            ..Default::default()
+        },
+    ))
+}
+
+fn download(api: &Session, id: &str) -> Result<Snapshot> {
+    let data = api.request(Request::Collections)?;
+    let feeds = parse_collections(&data)?;
+    let keys: HashSet<_> = feeds.iter().map(|f| f.key.as_str()).collect();
     let mut entries = Vec::new();
     let mut next = String::new();
     for _ in 0..4 {
@@ -239,43 +287,7 @@ fn download(api: &Session, id: &str) -> Result<Snapshot> {
             if !keys.contains(key) {
                 continue;
             }
-            let link = item["alternate"][0]["href"]
-                .as_str()
-                .or_else(|| item["canonicalUrl"].as_str())
-                .and_then(|s| local::web_url(s).ok())
-                .map(String::from)
-                .unwrap_or_default();
-            let raw = item["content"]["content"]
-                .as_str()
-                .or_else(|| item["summary"]["content"].as_str())
-                .unwrap_or_default();
-            let raw = &raw[..raw.floor_char_boundary(96_000.min(raw.len()))];
-            let guid = item["id"].as_str().context("文章没有标识符")?;
-            entries.push((
-                key.to_string(),
-                Article {
-                    guid: guid.to_owned(),
-                    title: local::plain(item["title"].as_str().unwrap_or("无标题")),
-                    body: local::plain(raw),
-                    html: local::document(raw, &link),
-                    url: link,
-                    byline: item["author"].as_str().unwrap_or_default().into(),
-                    date: item["published"]
-                        .as_i64()
-                        .or_else(|| item["crawled"].as_i64())
-                        .unwrap_or_default()
-                        / 1000,
-                    read: !item["unread"].as_bool().context("缺少已读状态")?,
-                    star: item["tags"].as_array().is_some_and(|tags| {
-                        tags.iter().any(|tag| {
-                            tag["id"]
-                                .as_str()
-                                .is_some_and(|s| s.ends_with("/tag/global.saved"))
-                        })
-                    }),
-                    ..Default::default()
-                },
-            ));
+            entries.push(parse_article(key, item)?);
             if entries.len() >= 100 {
                 break;
             }

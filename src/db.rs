@@ -3,7 +3,7 @@ use chrono::Local;
 use rusqlite::{Connection, params};
 use std::path::Path;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Feed {
     pub key: String,
     pub name: String,
@@ -14,7 +14,7 @@ pub struct Feed {
     pub etag: String,
     pub modified: String,
 }
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Article {
     pub id: i64,
     pub guid: String,
@@ -56,13 +56,20 @@ impl Library {
             UNIQUE(feed,guid));
         CREATE INDEX IF NOT EXISTS unread_counts ON articles(feed,read);
         CREATE INDEX IF NOT EXISTS by_date ON articles(date DESC);
-        CREATE TABLE IF NOT EXISTS account (id TEXT PRIMARY KEY);")?;
+        CREATE TABLE IF NOT EXISTS account (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS web_reader (account_id TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS web_marks (
+            id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE, read INTEGER, star INTEGER);
+        CREATE VIEW IF NOT EXISTS displayed AS
+            SELECT a.id,feed,guid,title,url,byline,body,date,html,
+                coalesce(m.read,a.read) AS read, coalesce(m.star,a.star) AS star
+            FROM articles a LEFT JOIN web_marks m ON m.id=a.id AND EXISTS (SELECT 1 FROM web_reader);")?;
         Ok(Self(c))
     }
     pub fn feeds(&self) -> Result<Vec<Feed>> {
         let mut s = self.0.prepare(
             "SELECT key,name,folder,remote,error,etag,modified,
-            (SELECT count(*) FROM articles WHERE feed=key AND read=0)
+            (SELECT count(*) FROM displayed WHERE feed=key AND read=0)
             FROM feeds ORDER BY remote,folder COLLATE NOCASE,name COLLATE NOCASE",
         )?;
         Ok(s.query_map([], |r| {
@@ -164,7 +171,7 @@ impl Library {
             .map(|t| t.timestamp())
             .unwrap_or(0);
         let mut s=self.0.prepare(&format!("SELECT id,name,title,date,read,star,substr(body,1,120)
-            FROM articles JOIN feeds ON key=feed WHERE ({clause}) AND
+            FROM displayed JOIN feeds ON key=feed WHERE ({clause}) AND
             (?3='' OR instr(lower(title),lower(?3)) OR instr(lower(body),lower(?3)) OR instr(lower(name),lower(?3)))
             ORDER BY date DESC,id DESC"))?;
         Ok(s.query_map(params![feed, midnight, q.trim()], |r| {
@@ -182,20 +189,31 @@ impl Library {
         .collect::<Result<_, _>>()?)
     }
     pub fn article(&self, id: i64) -> Result<Article> {
-        Ok(self.0.query_row("SELECT name,title,url,byline,body,date,read,star,html FROM articles JOIN feeds ON key=feed WHERE id=?",[id],
+        Ok(self.0.query_row("SELECT name,title,url,byline,body,date,read,star,html FROM displayed JOIN feeds ON key=feed WHERE id=?",[id],
             |r|Ok(Article{id,source:r.get(0)?, title:r.get(1)?,url:r.get(2)?,byline:r.get(3)?,body:r.get(4)?,
                 date:r.get(5)?,read:r.get(6)?,star:r.get(7)?,html:r.get(8)?,..Default::default()}))?)
     }
     pub fn mark(&self, ids: &[i64], star: bool, value: bool) -> Result<()> {
         let field = if star { "star" } else { "read" };
         let tx = self.0.unchecked_transaction()?;
+        // Web reading is strictly one-way. Its local overrides survive refreshes
+        // and disconnects without changing even an existing pending API write.
+        let web: bool =
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM web_reader)", [], |r| r.get(0))?;
         {
+            let mut overlay = tx.prepare(&format!(
+                "INSERT INTO web_marks(id,{field})
+                 SELECT id,?1 FROM articles JOIN feeds ON key=feed WHERE id=?2 AND remote
+                 ON CONFLICT(id) DO UPDATE SET {field}=?1"
+            ))?;
             let mut s = tx.prepare(&format!(
                 "UPDATE articles SET {field}=?1,
               dirty_{field}=(SELECT remote FROM feeds WHERE key=feed) WHERE id=?2 AND {field}<>?1"
             ))?;
             for id in ids {
-                s.execute(params![value, id])?;
+                if !web || overlay.execute(params![value, id])? == 0 {
+                    s.execute(params![value, id])?;
+                }
             }
         }
         tx.commit()?;
@@ -246,9 +264,26 @@ impl Library {
         Ok(())
     }
     pub fn sync(&self, id: &str, feeds: &[Feed], articles: &[(String, Article)]) -> Result<()> {
+        self.store_remote(id, feeds, articles, false)
+    }
+    pub fn sync_web(&self, id: &str, feeds: &[Feed], articles: &[(String, Article)]) -> Result<()> {
+        self.store_remote(id, feeds, articles, true)
+    }
+    fn store_remote(
+        &self,
+        id: &str,
+        feeds: &[Feed],
+        articles: &[(String, Article)],
+        web: bool,
+    ) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
         self.check_account(id)?;
         tx.execute("INSERT OR IGNORE INTO account VALUES (?)", [id])?;
+        if web {
+            tx.execute("INSERT OR IGNORE INTO web_reader VALUES (?)", [id])?;
+        } else {
+            tx.execute("DELETE FROM web_reader", [])?;
+        }
         for f in feeds {
             ensure!(
                 f.remote && f.key.starts_with("feed/"),

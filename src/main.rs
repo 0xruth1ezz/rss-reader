@@ -18,6 +18,10 @@ fn main() -> impl std::process::Termination {
         feedly::LOGIN_COMPONENT,
         std::rc::Rc::new(feedly::login::create),
     );
+    components.register(
+        feedly::WEB_COMPONENT,
+        std::rc::Rc::new(feedly::login::create_reader),
+    );
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<ui::App>()),
         platform::AppOptions {

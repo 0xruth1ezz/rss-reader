@@ -1,6 +1,6 @@
 [package]
 name = "netnewswire-windows"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.97"
 publish = false
@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 nsh-core = "=0.11.1"
 nsh-base = { version = "=0.11.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 url = "2"

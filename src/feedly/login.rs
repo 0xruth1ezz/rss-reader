@@ -1,7 +1,8 @@
-//! The only WebView in the application is this short-lived nsh login control.
-//! Use a separate InPrivate profile. The browser never has access to native
-//! commands and never passes credentials through the UI's JSON event channel.
+//! Separate InPrivate controllers for OAuth sign-in and opt-in web reading.
+//! Both disable JavaScript messaging, host objects and credential autofill.
+mod reader;
 use super::oauth::{Flow, Grant, Registration};
+use super::web;
 use nsh_platform_windows::{
     ComponentContext, FocusDirection, NativeComponent, WindowPlacement,
     windows::{
@@ -12,6 +13,7 @@ use nsh_platform_windows::{
         core::{HSTRING, Interface, PCWSTR, PWSTR, Result, w},
     },
 };
+use reader::Reader;
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
@@ -36,6 +38,15 @@ pub fn take(ticket: u64) -> Option<Grant> {
 }
 
 pub fn create(cx: ComponentContext) -> Box<dyn NativeComponent> {
+    control(cx, None)
+}
+
+pub fn create_reader(cx: ComponentContext) -> Box<dyn NativeComponent> {
+    let reader = Reader::new(cx.clone());
+    control(cx, Some(reader))
+}
+
+fn control(cx: ComponentContext, reader: Option<Reader>) -> Box<dyn NativeComponent> {
     // SAFETY: created on nsh's STA thread. nsh reparents this initially hidden
     // container, and owns its placement for the lifetime of the component.
     let window = unsafe {
@@ -57,6 +68,7 @@ pub fn create(cx: ComponentContext) -> Box<dyn NativeComponent> {
     .ok();
     let control = Rc::new(Control {
         cx,
+        reader,
         window,
         controller: RefCell::new(None),
         ticket: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -69,6 +81,7 @@ pub fn create(cx: ComponentContext) -> Box<dyn NativeComponent> {
     Box::new(Login(control))
 }
 struct Control {
+    reader: Option<Reader>,
     cx: ComponentContext,
     window: Option<HWND>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
@@ -102,6 +115,21 @@ impl NativeComponent for Login {
         controller.is_some_and(|c| unsafe { c.MoveFocus(reason) }.is_ok())
     }
     fn set_prop(&mut self, _: &str, _: Option<&Value>) {}
+    fn command(&mut self, name: &str, arg: &Value) {
+        if self.0.reader.is_none() {
+            return;
+        }
+        let target = match name {
+            "all" => arg.as_str().and_then(web::all_page),
+            "home" => Some(web::HOME.to_owned()),
+            _ => None,
+        };
+        if let Some(target) = target
+            && self.0.navigate_reader(&target).is_err()
+        {
+            self.0.error("请打开 Feedly 网页检查登录状态");
+        }
+    }
 }
 
 impl Drop for Control {
@@ -155,6 +183,10 @@ impl Control {
         let mut r = RECT::default();
         // SAFETY: same-thread controller with its live parent HWND.
         unsafe {
+            if !show {
+                // Retain the last nonzero viewport even when the HWND is clipped.
+                return c.SetIsVisible(false);
+            }
             GetClientRect(self.window.ok_or(E_FAIL)?, &mut r)?;
             c.SetBounds(r)?;
             c.SetIsVisible(show)
@@ -203,18 +235,27 @@ impl Control {
         // SAFETY: never fall back to the default profile if isolation fails.
         unsafe {
             let opts = env.CreateCoreWebView2ControllerOptions()?;
-            opts.SetProfileName(&HSTRING::from(format!("Feedly{}", std::process::id())))?;
+            opts.SetProfileName(&HSTRING::from(format!(
+                "Feedly{}_{}",
+                std::process::id(),
+                self.ticket
+            )))?;
             opts.SetIsInPrivateModeEnabled(true)?;
             env.CreateCoreWebView2ControllerWithOptions(self.window.ok_or(E_FAIL)?, &opts, &handler)
         }
     }
     fn ready(self: &Rc<Self>, controller: ICoreWebView2Controller) -> Result<()> {
         let weak = Rc::downgrade(self);
-        let flow = Registration::configured()
-            .and_then(Flow::start)
-            .map_err(|_| E_FAIL)?;
-        let login_url = HSTRING::from(flow.url().as_str());
-        self.flow.replace(Some(flow));
+        let login_url = if self.reader.is_some() {
+            HSTRING::from(web::HOME)
+        } else {
+            let flow = Registration::configured()
+                .and_then(Flow::start)
+                .map_err(|_| E_FAIL)?;
+            let login_url = HSTRING::from(flow.url().as_str());
+            self.flow.replace(Some(flow));
+            login_url
+        };
         let mut token = 0;
         // SAFETY: callbacks run on the creating STA and hold weak references.
         unsafe {
@@ -227,6 +268,9 @@ impl Control {
             let settings = settings.cast::<ICoreWebView2Settings4>()?;
             settings.SetIsPasswordAutosaveEnabled(false)?;
             settings.SetIsGeneralAutofillEnabled(false)?;
+            if self.reader.is_some() {
+                self.observe(&web)?;
+            }
             let focus = Rc::downgrade(self);
             controller.add_MoveFocusRequested(
                 &MoveFocusRequestedEventHandler::create(Box::new(move |_, args| {
@@ -255,6 +299,15 @@ impl Control {
                             args.SetCancel(true)?;
                             return Ok(());
                         };
+                        if let Some(reader) = &c.reader {
+                            if !allowed(&uri) {
+                                args.SetCancel(true)?;
+                                c.error("网页阅读仅允许 Feedly 与登录服务");
+                            } else {
+                                reader.reset(&c.cx);
+                            }
+                            return Ok(());
+                        }
                         // Drop the borrow before consuming the one-shot flow.
                         let callback = url::Url::parse(&uri).ok().filter(|url| {
                             c.flow
