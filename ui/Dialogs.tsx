@@ -83,8 +83,7 @@ export function ApiDialog() {
           height: manual() ? undefined : "92%",
           padding: 24,
           gap: 18,
-          borderTopWidth: 3,
-          borderColor: tone().accent,
+          borderRadius: 13,
         }}
       >
         <View style={{ ...line, gap: 12 }}>
@@ -160,8 +159,8 @@ type WebEvents = {
   batch: unknown;
   unavailable: number;
 };
-const Web = nativeComponent<{}, WebEvents>("reader/FeedlyWeb", {
-  props: [],
+const Web = nativeComponent<{ profile: string }, WebEvents>("reader/FeedlyWeb", {
+  props: ["profile"],
   events: [
     "origin",
     "failure",
@@ -174,7 +173,7 @@ const Web = nativeComponent<{}, WebEvents>("reader/FeedlyWeb", {
   ],
 });
 
-// Keep this native view mounted while reading so its InPrivate session survives.
+// Keep this native view mounted so background loads and foreground reading share a controller.
 export function WebDialog() {
   let web!: NativeComponentRef;
   const site = signal("正在连接 Feedly…");
@@ -199,8 +198,7 @@ export function WebDialog() {
           padding: 16,
           backgroundColor: tone().paper,
           gap: 10,
-          borderTopWidth: 3,
-          borderColor: tone().accent,
+          borderRadius: 13,
         }}
       >
         <View style={{ ...line, gap: 10 }}>
@@ -215,6 +213,7 @@ export function WebDialog() {
         <Web
           ref={web}
           testID="feedly-web"
+          profile={state().profile ?? ""}
           style={{ flex: 1 }}
           focusable={state().login}
           onOrigin={(v) => site.set(v)}
@@ -228,7 +227,7 @@ export function WebDialog() {
         />
         <Text style={{ fontSize: 14, color: tone().accent, numberOfLines: 2 }}>{state().notice}</Text>
         <Text style={{ fontSize: 13, color: tone().muted }}>
-          网页在本次运行期间保持登录。仅导入网页加载的订阅和文章，已读和星标仅保存在本机。
+          此设备会保留网页登录，重启后自动恢复。「断开连接」可退出本机登录。已读和星标仅保存在本机。
         </Text>
       </View>
     </View>

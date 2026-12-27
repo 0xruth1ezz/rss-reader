@@ -1,5 +1,5 @@
-import { keymap, mount, signal, Text, untracked, View } from "nsh";
-import { Window } from "nsh/desktop";
+import { cleanup, keymap, mount, signal, Text, untracked, View } from "nsh";
+import { Application, currentWindow, Tray, Window } from "nsh/desktop";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { send, state } from "./store";
 import { Sidebar } from "./Sidebar";
@@ -11,8 +11,26 @@ import { Tool } from "./Controls";
 import { WidthEditor, dividerWidth, minimum, maximum, clamp } from "./Widths";
 
 function Workspace() {
+  const window = currentWindow();
+  const show = () => window.focus();
+  Tray.set({
+    tooltip: "NetNewsWire",
+    onClick: show,
+    menu: [
+      { label: "打开 NetNewsWire", onSelect: show },
+      { type: "separator" },
+      { label: "退出 NetNewsWire", onSelect: () => Application.quit() },
+    ],
+  });
+  cleanup(() => Tray.set(null));
+  window.on("closePress", ({ reason }) => {
+    if (reason === "system") Application.quit();
+    else window.hide();
+  });
+  Application.on("secondInstance", show);
+
   // Read only once. Subscribing the window factory to every model change
-  // would replace the native WebView and drop its InPrivate session.
+  // would replace the native WebView and interrupt the current session.
   const initial = untracked(state);
   if (initial.fatal) return <Text>{initial.fatal}</Text>;
   // Persist the two independent dimensions. The page absorbs window resizing.
@@ -89,13 +107,10 @@ function Workspace() {
           height: 38,
           paddingHorizontal: 12,
           backgroundColor: tone().inset,
-          borderTopWidth: 1,
-          borderColor: tone().edge,
           gap: 12,
         }}
       >
         <Text style={{ flex: 1, fontSize: 13, color: tone().body, numberOfLines: 1 }}>{state().status}</Text>
-        <Text style={{ fontSize: 12, color: tone().muted }}>拖动分隔线调整栏宽</Text>
         <Tool label="设置栏宽" compact press={configure} />
         <Tool label="恢复栏宽" compact press={() => resize([228, 338])} />
       </View>
@@ -115,6 +130,7 @@ function Workspace() {
 mount(() => (
   <Window
     id="main"
+    closeOnPress={false}
     defaultSize={{ width: 1260, height: 820 }}
     minSize={{ width: 980, height: 580 }}
     title="NetNewsWire · Windows"

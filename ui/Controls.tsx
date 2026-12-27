@@ -1,6 +1,6 @@
 import { Text, View } from "nsh";
 import { Input } from "nsh/base";
-import { focus, font, line, tone } from "./theme";
+import { focus, font, lift, line, tone } from "./theme";
 
 export function Tool(p: {
   label: string;
@@ -12,6 +12,7 @@ export function Tool(p: {
   grow?: boolean;
   compact?: boolean;
   hint?: string;
+  icon?: string;
   id?: string;
 }) {
   return (
@@ -32,27 +33,32 @@ export function Tool(p: {
         minWidth: 32,
         height: 36,
         paddingHorizontal: p.compact ? 6 : 11,
-        borderRadius: 2,
+        borderRadius: 8,
         borderWidth: p.outline ? 1 : 0,
         borderColor: tone().field,
-        backgroundColor: p.primary ? tone().accent : undefined,
+        backgroundColor: p.primary ? tone().accent : p.selected ? tone().select : undefined,
         cursor: p.disabled ? "not-allowed" : "pointer",
       }}
       hoverStyle={{ backgroundColor: p.primary ? tone().deep : tone().hover }}
       activeStyle={{ backgroundColor: p.primary ? tone().deep : tone().pressed }}
     >
-      <Text
-        style={{
-          fontFamily: font.ui,
-          fontSize: 13,
-          fontWeight: "600",
-          numberOfLines: 1,
-          textAlign: "center",
-          color: p.primary ? tone().onAccent : p.selected ? tone().accent : tone().ink,
-        }}
-      >
-        {p.label}
-      </Text>
+      <If when={!!p.icon}>
+        <Glyph code={p.icon!} size={17} />
+      </If>
+      <If when={!p.icon}>
+        <Text
+          style={{
+            fontFamily: font.ui,
+            fontSize: 13,
+            fontWeight: p.primary || p.selected ? "600" : "500",
+            numberOfLines: 1,
+            textAlign: "center",
+            color: p.primary ? tone().onAccent : p.selected ? tone().accent : tone().ink,
+          }}
+        >
+          {p.label}
+        </Text>
+      </If>
     </View>
   );
 }
@@ -63,6 +69,7 @@ export function Field(p: {
   change: (v: string) => void;
   submit?: () => void;
   masked?: boolean;
+  borderless?: boolean;
 }) {
   return (
     <Input
@@ -78,10 +85,10 @@ export function Field(p: {
         paddingHorizontal: 10,
         fontSize: 14,
         color: tone().ink,
-        backgroundColor: tone().paper,
-        borderWidth: 1,
+        backgroundColor: tone().well,
         borderColor: tone().field,
-        borderRadius: 2,
+        borderWidth: p.borderless ? 0 : 1,
+        borderRadius: 8,
       }}
       focusStyle={focus()}
     />
@@ -100,5 +107,41 @@ export function Glyph(p: { code: string; active?: boolean; size?: number }) {
     >
       {p.code}
     </Text>
+  );
+}
+
+// Local source identity, shared by subscriptions, timeline and article.
+// Never request a tracking pixel or logo from the publisher while browsing.
+export function SourceMark(p: { name: string; size?: number }) {
+  const size = () => p.size ?? 32;
+  const tint = () => {
+    let hash = 0;
+    for (const character of p.name) hash = (hash * 31 + character.codePointAt(0)!) >>> 0;
+    return tone().sources[hash % tone().sources.length];
+  };
+  return (
+    <View
+      style={{
+        width: size(),
+        height: size(),
+        borderRadius: size() / 2,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: tone().icon,
+        ...lift(3),
+      }}
+    >
+      <Text
+        style={{
+          fontFamily: font.ui,
+          color: tint(),
+          fontWeight: "700",
+          fontSize: Math.round(size() * 0.55),
+          numberOfLines: 1,
+        }}
+      >
+        {Array.from(p.name.trim())[0]?.toUpperCase() || "•"}
+      </Text>
+    </View>
   );
 }

@@ -29,6 +29,7 @@ fn main() -> impl std::process::Termination {
             components,
             title: "NetNewsWire · Windows".into(),
             app_id: "io.github.0xruth1ezz.rssreader".into(),
+            single_instance: true,
             size: (1260, 820),
             ..Default::default()
         },

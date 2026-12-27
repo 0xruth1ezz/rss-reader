@@ -1,4 +1,4 @@
-//! Separate InPrivate controllers for OAuth sign-in and opt-in web reading.
+//! OAuth runs InPrivate. The web reader uses a dedicated, named profile.
 //! Both disable JavaScript messaging, host objects and credential autofill.
 mod reader;
 use super::oauth::{Flow, Grant, Registration};
@@ -24,6 +24,13 @@ use std::{
     },
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
+
+// The engine commits the disconnect before releasing the native view. Only
+// explicit disconnects should retire a profile when the UI thread drops it.
+static DISCARD: Mutex<Option<String>> = Mutex::new(None);
+pub fn discard_on_close(profile: String) {
+    *DISCARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(profile);
+}
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 // One login dialog. Pass a single-use authorization grant between
@@ -74,6 +81,8 @@ fn control(cx: ComponentContext, reader: Option<Reader>) -> Box<dyn NativeCompon
         ticket: NEXT.fetch_add(1, Ordering::Relaxed),
         flow: RefCell::new(None),
         started: Cell::new(false),
+        visible: Cell::new(false),
+        profile: std::cell::OnceCell::new(),
     });
     if window.is_none() {
         control.error("无法创建登录窗口")
@@ -88,6 +97,8 @@ struct Control {
     ticket: u64,
     flow: RefCell<Option<Flow>>,
     started: Cell<bool>,
+    visible: Cell<bool>,
+    profile: std::cell::OnceCell<String>,
 }
 struct Login(Rc<Control>);
 
@@ -97,7 +108,8 @@ impl NativeComponent for Login {
     }
     fn window_placed(&mut self, at: Option<WindowPlacement>) {
         let c = &self.0;
-        if at.is_some() && !c.started.replace(true) && c.start().is_err() {
+        c.visible.set(at.is_some());
+        if c.reader.is_none() && at.is_some() && !c.started.replace(true) && c.start().is_err() {
             c.error("无法启动登录，请检查 Edge WebView2 Runtime");
         }
         if let Some(controller) = c.controller.borrow().as_ref() {
@@ -114,7 +126,26 @@ impl NativeComponent for Login {
         let controller = self.0.controller.borrow().clone();
         controller.is_some_and(|c| unsafe { c.MoveFocus(reason) }.is_ok())
     }
-    fn set_prop(&mut self, _: &str, _: Option<&Value>) {}
+    fn set_prop(&mut self, name: &str, value: Option<&Value>) {
+        let c = &self.0;
+        // A restored reader starts fully clipped. It may never receive a
+        // visible placement, so start it as soon as nsh has adopted its HWND.
+        if name != "profile" || c.reader.is_none() || c.started.get() {
+            return;
+        }
+        let Some(profile) = value
+            .and_then(Value::as_str)
+            .filter(|s| web::valid_profile(s))
+        else {
+            return;
+        };
+        if c.profile.set(profile.to_owned()).is_ok() {
+            c.started.set(true);
+            if c.start().is_err() {
+                c.error("无法恢复网页阅读，请检查 Edge WebView2 Runtime");
+            }
+        }
+    }
     fn command(&mut self, name: &str, arg: &Value) {
         if self.0.reader.is_none() {
             return;
@@ -138,6 +169,32 @@ impl Drop for Control {
         // SAFETY: references to this component never cross the UI thread.
         unsafe {
             if let Some(c) = self.controller.get_mut().take() {
+                let discard = self.profile.get().is_some_and(|name| {
+                    DISCARD
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take_if(|pending| pending == name)
+                        .is_some()
+                });
+                if discard
+                    && let Ok(profile) = c
+                        .CoreWebView2()
+                        .and_then(|web| web.cast::<ICoreWebView2_13>())
+                        .and_then(|web| web.Profile())
+                {
+                    // Deletion is managed by WebView2. Older runtimes can
+                    // clear data instead. Neither path ever reuses the name.
+                    if profile
+                        .cast::<ICoreWebView2Profile8>()
+                        .and_then(|p| p.Delete())
+                        .is_err()
+                        && let Ok(p) = profile.cast::<ICoreWebView2Profile2>()
+                    {
+                        let _ = p.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(
+                            Box::new(|_| Ok(())),
+                        ));
+                    }
+                }
                 let _ = c.Close();
             }
             if let Some(h) = self.window {
@@ -195,7 +252,11 @@ impl Control {
     fn start(self: &Rc<Self>) -> Result<()> {
         let base =
             directories::ProjectDirs::from("io", "rss-reader", "NetNewsWire").ok_or(E_FAIL)?;
-        let folder = base.cache_dir().join("SignIn");
+        let folder = if self.reader.is_some() {
+            base.data_local_dir().join("FeedlyWeb")
+        } else {
+            base.cache_dir().join("SignIn")
+        };
         std::fs::create_dir_all(&folder).map_err(|_| E_FAIL)?;
         let path = HSTRING::from(folder.as_os_str());
         let weak = Rc::downgrade(self);
@@ -204,7 +265,7 @@ impl Control {
                 if let Some(c) = weak.upgrade()
                     && status.and_then(|_| c.init(env.ok_or(E_FAIL)?)).is_err()
                 {
-                    c.error("无法创建 InPrivate 登录窗口，请更新 WebView2 Runtime");
+                    c.error("无法创建 Feedly 登录窗口，请更新 WebView2 Runtime");
                 }
                 Ok(())
             }));
@@ -235,12 +296,18 @@ impl Control {
         // SAFETY: never fall back to the default profile if isolation fails.
         unsafe {
             let opts = env.CreateCoreWebView2ControllerOptions()?;
-            opts.SetProfileName(&HSTRING::from(format!(
-                "Feedly{}_{}",
-                std::process::id(),
-                self.ticket
-            )))?;
-            opts.SetIsInPrivateModeEnabled(true)?;
+            if self.reader.is_some() {
+                let profile = self.profile.get().ok_or(E_FAIL)?;
+                opts.SetProfileName(&HSTRING::from(profile.as_str()))?;
+                opts.SetIsInPrivateModeEnabled(false)?;
+            } else {
+                opts.SetProfileName(&HSTRING::from(format!(
+                    "Feedly{}_{}",
+                    std::process::id(),
+                    self.ticket
+                )))?;
+                opts.SetIsInPrivateModeEnabled(true)?;
+            }
             env.CreateCoreWebView2ControllerWithOptions(self.window.ok_or(E_FAIL)?, &opts, &handler)
         }
     }
@@ -352,7 +419,17 @@ impl Control {
                 })),
                 &mut token,
             )?;
-            self.place(&controller, true)?;
+            // A never-shown WebView needs a usable viewport for Feedly to
+            // lay out its timeline without flashing the login dialog.
+            if !self.visible.get() {
+                controller.SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1100,
+                    bottom: 720,
+                })?;
+            }
+            self.place(&controller, self.visible.get())?;
             self.controller.replace(Some(controller));
             web.Navigate(&login_url)
         }

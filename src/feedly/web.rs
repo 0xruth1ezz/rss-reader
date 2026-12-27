@@ -10,6 +10,19 @@ use url::Url;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const HOME: &str = "https://feedly.com/i/my/me";
 
+// A fresh profile for every explicit connection. Never reuse disconnected
+// profiles, even if the runtime has not finished removing their data.
+pub fn new_profile() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("无法创建 Feedly 浏览器配置"))?;
+    Ok(format!("reader-{:032x}", u128::from_le_bytes(bytes)))
+}
+
+pub fn valid_profile(name: &str) -> bool {
+    name.strip_prefix("reader-")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn user_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() < 256
@@ -453,5 +466,110 @@ mod tests {
         app.press("断开").unwrap();
         app.wait_for("登录 Feedly").unwrap();
         app.wait_for("★ 已星标").unwrap();
+    }
+
+    #[test]
+    fn a_fresh_engine_restores_the_verified_web_profile_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restart.sqlite");
+        let start = || {
+            nsh_testing::Headless::start(crate::ui::engine(&format!("database:{}", path.display())))
+                .unwrap()
+        };
+        let profile = |app: &nsh_testing::Headless| {
+            app.screen()
+                .native_component("id:feedly-web")
+                .unwrap()
+                .unwrap()
+                .props
+                .get("profile")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let mut app = start();
+        app.wait_for("登录 Feedly").unwrap();
+        app.press("登录 Feedly").unwrap();
+        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        let name = profile(&app);
+        assert!(valid_profile(&name));
+        assert_eq!(Library::open(&path).unwrap().web_profile().unwrap(), None);
+        app.native_event("id:feedly-web", "generation", json!(2))
+            .unwrap();
+        app.native_event("id:feedly-web", "batch", json!(fixture()))
+            .unwrap();
+        app.wait_for("网页阅读 · 标记仅本机").unwrap();
+        drop(app);
+        assert_eq!(
+            Library::open(&path)
+                .unwrap()
+                .web_profile()
+                .unwrap()
+                .as_ref(),
+            Some(&name)
+        );
+        let mut app = start();
+        app.wait_for("正在恢复登录…").unwrap();
+        assert!(!app.screen().matches("Feedly 网页阅读 · 实验功能").unwrap());
+        let hidden = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("feedly-web"))
+            .expect("background reader");
+        assert!(hidden.hidden);
+        let host = app.engine().control();
+        let emit = |name: &str, data: Value| {
+            host.dispatch_event(
+                hidden.id,
+                nsh_core::EventKind::NativeEvent,
+                nsh_core::EventPayload::Native {
+                    name: name.into(),
+                    data,
+                },
+            )
+        };
+        emit("generation", json!(2));
+        emit("batch", json!(fixture()));
+        app.wait_for("网页阅读 · 标记仅本机").unwrap();
+        app.press("打开网页").unwrap();
+        app.wait_for("返回阅读器").unwrap();
+        assert_eq!(profile(&app), name);
+        app.press("断开连接").unwrap();
+        app.wait_for("登录 Feedly").unwrap();
+        drop(app);
+        let mut app = start();
+        app.wait_for("登录 Feedly").unwrap();
+        app.wait_for("Web story").unwrap();
+        app.press("登录 Feedly").unwrap();
+        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        assert_ne!(profile(&app), name);
+    }
+
+    #[test]
+    fn cached_articles_are_not_login_consent() {
+        let b = fixture();
+        let db = Library::open(std::path::Path::new(":memory:")).unwrap();
+        db.sync_web(&b.user, &b.feeds, &b.entries).unwrap();
+        assert_eq!(db.web_profile().unwrap(), None);
+        let name = new_profile().unwrap();
+        db.sync_reader(&name, &b.user, &b.feeds, &b.entries)
+            .unwrap();
+        assert!(
+            db.sync_reader(&new_profile().unwrap(), "another", &b.feeds, &b.entries)
+                .is_err()
+        );
+        assert_eq!(db.web_profile().unwrap().as_ref(), Some(&name));
+        db.sync(&b.user, &b.feeds, &b.entries).unwrap();
+        assert_eq!(db.web_profile().unwrap(), None);
+        db.sync_reader(&name, &b.user, &b.feeds, &b.entries)
+            .unwrap();
+        db.forget().unwrap();
+        assert_eq!(db.web_profile().unwrap(), None);
+        assert!(
+            db.sync_reader("../SignIn", &b.user, &b.feeds, &b.entries)
+                .is_err()
+        );
     }
 }

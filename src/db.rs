@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use chrono::Local;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -60,6 +60,9 @@ impl Library {
         CREATE INDEX IF NOT EXISTS by_date ON articles(date DESC);
         CREATE TABLE IF NOT EXISTS account (id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS web_reader (account_id TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS web_session (
+            account_id TEXT PRIMARY KEY REFERENCES web_reader(account_id) ON DELETE CASCADE,
+            profile TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS web_marks (
             id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE, read INTEGER, star INTEGER);
         CREATE VIEW IF NOT EXISTS displayed AS
@@ -291,6 +294,44 @@ impl Library {
     pub fn sync(&self, id: &str, feeds: &[Feed], articles: &[(String, Article)]) -> Result<()> {
         self.store_remote(id, feeds, articles, false)
     }
+    // web_reader also controls offline marks, so it cannot indicate a live
+    // session. Only the opaque WebView2 profile name is persisted here.
+    pub fn web_profile(&self) -> Result<Option<String>> {
+        let profile: Option<String> = self
+            .0
+            .query_row(
+                "SELECT profile FROM web_session JOIN web_reader USING(account_id) LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(profile.filter(|name| crate::feedly::web::valid_profile(name)))
+    }
+
+    pub fn forget_profile(&self) -> Result<()> {
+        self.0.execute("DELETE FROM web_session", [])?;
+        Ok(())
+    }
+
+    pub fn sync_reader(
+        &self,
+        profile: &str,
+        id: &str,
+        feeds: &[Feed],
+        articles: &[(String, Article)],
+    ) -> Result<()> {
+        ensure!(
+            crate::feedly::web::valid_profile(profile),
+            "无效的 Feedly 浏览器配置"
+        );
+        let tx = self.0.unchecked_transaction()?;
+        self.store_remote_in(&tx, id, feeds, articles, true)?;
+        tx.execute("INSERT INTO web_session VALUES (?1,?2) ON CONFLICT(account_id) DO UPDATE SET profile=excluded.profile WHERE profile<>excluded.profile", params![id,profile])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn sync_web(&self, id: &str, feeds: &[Feed], articles: &[(String, Article)]) -> Result<()> {
         self.store_remote(id, feeds, articles, true)
     }
@@ -302,6 +343,19 @@ impl Library {
         web: bool,
     ) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
+        self.store_remote_in(&tx, id, feeds, articles, web)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn store_remote_in(
+        &self,
+        tx: &Connection,
+        id: &str,
+        feeds: &[Feed],
+        articles: &[(String, Article)],
+        web: bool,
+    ) -> Result<()> {
         self.check_account(id)?;
         tx.execute("INSERT OR IGNORE INTO account VALUES (?)", [id])?;
         if web {
@@ -322,10 +376,9 @@ impl Library {
         }
         for (key, a) in articles {
             if feeds.iter().any(|f| &f.key == key) {
-                Self::put(&tx, key, a, true)?;
+                Self::put(tx, key, a, true)?;
             }
         }
-        tx.commit()?;
         Ok(())
     }
     pub fn forget(&self) -> Result<()> {

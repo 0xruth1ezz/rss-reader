@@ -40,6 +40,8 @@ interface Model {
   login: boolean;
   web: boolean;
   webReady: boolean;
+  profile: string | null;
+  restoring: boolean;
   notice: string;
   load: [number, string];
   connected: boolean;

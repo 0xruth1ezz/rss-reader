@@ -399,3 +399,61 @@ fn desktop_focus_and_width_validation() {
         .width;
     assert_eq!(width, px(228.));
 }
+
+#[test]
+fn close_to_tray_restore_and_explicit_quit() {
+    use nsh_core::{
+        Command, EventKind, EventPayload, PayloadValue, ROOT_ID,
+        desktop::{DesktopCommand, MenuItem},
+    };
+    let mut app = nsh_testing::Headless::start(crate::ui::engine("")).unwrap();
+    app.wait_for("开始阅读").unwrap();
+    let tray = app
+        .screen()
+        .commands()
+        .iter()
+        .find_map(|(_, c)| {
+            if let Command::Desktop(cmd) = c
+                && let DesktopCommand::SetTray(Some(tray)) = &**cmd
+            {
+                Some(tray.clone())
+            } else {
+                None
+            }
+        })
+        .expect("tray installed");
+    let menu = |label: &str| {
+        tray.menu
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Action(a) if a.label == label && a.enabled => Some(a.id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let host = app.engine().control();
+    let click = |id: u32| {
+        host.dispatch_event(
+            ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(id.into()))]),
+        )
+    };
+    app.press("登录 Feedly").unwrap();
+    app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+    let original = app.screen().id("id:feedly-web").unwrap();
+    for action in [tray.click, menu("打开 NetNewsWire")] {
+        assert_ne!(action, 0);
+        app.press_window_close("main").unwrap();
+        assert!(!app.quit());
+        assert!(!app.window_state("main").unwrap().unwrap().visible);
+        click(action);
+        app.wait_for("Feedly 网页阅读 · 实验功能").unwrap();
+        assert!(app.window_state("main").unwrap().unwrap().visible);
+        assert_eq!(app.screen().id("id:feedly-web").unwrap(), original);
+    }
+    app.press_window_close("main").unwrap();
+    click(menu("退出 NetNewsWire"));
+    app.settle();
+    assert!(app.quit());
+}

@@ -1,7 +1,7 @@
 import { computed, Image, Scroll, Text, View } from "nsh";
 import { feeds, logo, send, state, type Filter } from "./store";
-import { bar, focus, font, line, tone } from "./theme";
-import { Glyph, Tool } from "./Controls";
+import { bar, focus, font, lift, line, tone } from "./theme";
+import { Glyph, SourceMark, Tool } from "./Controls";
 
 function Nav(p: {
   title: string;
@@ -11,6 +11,8 @@ function Nav(p: {
   child?: boolean;
   error?: boolean;
 }) {
+  const source = () => typeof p.filter === "object" && "Feed" in p.filter;
+  const section = () => typeof p.filter === "object" && "Account" in p.filter;
   const chosen = () => JSON.stringify(p.filter) === JSON.stringify(state().filter);
   return (
     <View
@@ -23,24 +25,29 @@ function Nav(p: {
       activeStyle={{ backgroundColor: tone().pressed }}
       style={{
         ...line,
-        height: p.child ? 34 : 38,
-        paddingLeft: p.child ? 28 : 11,
+        height: p.filter === "All" ? 50 : 38,
+        paddingLeft: p.child ? 21 : 11,
         paddingRight: 12,
         gap: 10,
-        borderLeftWidth: 2,
+        borderRadius: 8,
+        ...(chosen() ? lift(4) : {}),
         cursor: "pointer",
-        borderLeftColor: chosen() ? tone().accent : tone().rail,
         backgroundColor: chosen() ? tone().select : tone().rail,
       }}
     >
-      <Glyph code={p.icon} active={chosen()} size={p.child ? 14 : 16} />
+      <If when={source() && !p.error}>
+        <SourceMark name={p.title} size={22} />
+      </If>
+      <If when={!source() || !!p.error}>
+        <Glyph code={p.icon} active={chosen() || p.filter === "All"} size={p.filter === "All" ? 19 : 16} />
+      </If>
       <Text
         style={{
           flex: 1,
-          color: p.error ? tone().error : chosen() ? tone().accent : tone().ink,
+          color: p.error ? tone().error : tone().body,
           numberOfLines: 1,
-          fontSize: p.child ? 13 : 14,
-          fontWeight: chosen() ? "600" : "400",
+          fontSize: section() || p.filter === "All" ? 16 : 14,
+          fontWeight: chosen() || section() ? "700" : "500",
         }}
       >
         {p.title}
@@ -71,7 +78,7 @@ function Account(p: { remote: boolean }) {
     }));
   });
   return (
-    <View style={{ marginTop: 14, borderTopWidth: 1, borderColor: tone().edge, paddingTop: 6 }}>
+    <View style={{ marginTop: 18 }}>
       <Nav
         filter={{ Account: p.remote }}
         icon={p.remote ? "\uE753" : "\uE7F8"}
@@ -92,7 +99,9 @@ function Account(p: { remote: boolean }) {
               {state().web
                 ? state().webReady
                   ? "网页阅读 · 标记仅本机"
-                  : "网页需要登录"
+                  : state().restoring
+                    ? "正在恢复登录…"
+                    : "网页需要登录"
                 : state().renewable
                   ? "已连接 · 自动续期"
                   : "已连接 · 到期需重新授权"}
@@ -169,8 +178,8 @@ export function Sidebar() {
   const unread = computed(() => feeds().reduce((n, f) => n + f.unread, 0));
   return (
     <View testID="sidebar" style={{ flex: 1, backgroundColor: tone().rail }}>
-      <View style={{ ...bar(12), borderColor: tone().edge, gap: 10 }}>
-        <Image src={logo} style={{ width: 28, height: 28 }} />
+      <View style={{ ...bar(12), gap: 7 }}>
+        <Image src={logo} style={{ width: 22, height: 22 }} />
         <Text
           style={{
             color: tone().ink,
@@ -178,19 +187,22 @@ export function Sidebar() {
             numberOfLines: 1,
             fontFamily: font.ui,
             fontWeight: "700",
-            fontSize: 17,
+            fontSize: 15,
             letterSpacing: -0.4,
           }}
         >
           NetNewsWire
         </Text>
+        <Tool
+          label="＋ 添加订阅"
+          hint="添加本地订阅"
+          compact
+          icon={"\uE710"}
+          press={() => send("begin", false)}
+        />
       </View>
-      <View style={{ ...line, paddingHorizontal: 12, paddingVertical: 14, gap: 6 }}>
-        <Tool label="＋ 添加订阅" primary grow press={() => send("begin", false)} />
-        <Tool label="刷新" compact disabled={state().busy} press={() => send("refresh")} />
-      </View>
-      <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 8, paddingBottom: 18 }}>
-        <Nav filter="All" title="全部文章" icon={"\uE8A5"} />
+      <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 10, paddingBottom: 18, paddingTop: 8 }}>
+        <Nav filter="All" title="全部文章" icon={"\uE945"} />
         <Nav filter="Today" title="今天" icon={"\uE787"} />
         <Nav filter="Unread" title="未读" icon={"\uE8C3"} count={unread()} />
         <Nav filter="Starred" title="星标" icon={"\uE734"} />
@@ -201,10 +213,8 @@ export function Sidebar() {
         style={{
           ...line,
           justifyContent: "space-between",
-          height: 52,
+          height: 44,
           paddingHorizontal: 8,
-          borderTopWidth: 1,
-          borderColor: tone().edge,
         }}
       >
         <Tool label="导入 OPML" compact press={() => send("opml", true)} disabled={state().busy} />

@@ -51,7 +51,8 @@ fn library() -> anyhow::Result<Library> {
 }
 #[cfg(test)]
 fn library() -> anyhow::Result<Library> {
-    Library::open(std::path::Path::new(":memory:"))
+    let path = global::<Option<std::path::PathBuf>>().get_untracked();
+    Library::open(path.as_deref().unwrap_or(std::path::Path::new(":memory:")))
 }
 
 fn stamp(ts: i64, long: bool) -> String {
@@ -122,7 +123,8 @@ impl Default for Store {
                         "filter":a.filter.get(),"query":a.query.get(),"busy":a.busy.get(),
                         "status":a.status.get(),"adding":a.adding.get(),"editing":a.editing.get(),
                         "draft":a.draft.get(),"folder":a.folder.get(),"remote":a.remote_add.get(),
-                        "login":a.login.get(),"web":a.web.get(),"webReady":a.web_ready.get(),
+                        "login":a.login.get(),"web":a.web_profile.with(Option::is_some),"profile":a.web_profile.get(),
+                        "restoring":a.restoring.get(),"webReady":a.web_ready.get(),
                         "notice":a.web_notice.get(),"load":a.web_load.get(),
                         "connected":a.connected(),"renewable":a.renewable(),"cached":a.cached(),
                         "oauth":oauth,"widths":widths,
@@ -154,9 +156,14 @@ impl Reader {
         )
     }
     pub fn model(_fixture: String, _cx: &mut ModuleCx) -> Signal<Value> {
+        #[cfg(test)]
+        if let Some(path) = _fixture.strip_prefix("database:") {
+            global::<Option<std::path::PathBuf>>().set(Some(path.into()));
+        }
         let store = global::<Store>();
         #[cfg(test)]
         if !_fixture.is_empty()
+            && !_fixture.starts_with("database:")
             && let Some(state) = store.with_untracked(|s| s.state)
         {
             feedly::tests::setup(&_fixture, state);
@@ -258,20 +265,20 @@ fn dispatch(a: State, name: &str, value: Value) -> anyhow::Result<()> {
         }
         "opml" => a.opml(value == true),
         "forget" => a.remove(None),
-        "web" => a.open_web(),
+        "web" => a.open_web()?,
         "hide" => {
             if a.web_ready.get_untracked() {
                 a.login.set(false)
             }
         }
-        "disconnect" => a.disconnect(),
+        "disconnect" => a.disconnect()?,
         "sync" => a.sync(),
-        "api" if !a.busy.get_untracked() && !a.web.get_untracked() => {
+        "api" if !a.busy.get_untracked() && !a.web_open() => {
             a.begin(false);
             a.login.set(true)
         }
         "dismiss" => a.login.set(false),
-        "token" if a.login.get_untracked() && !a.web.get_untracked() => {
+        "token" if a.login.get_untracked() && !a.web_open() => {
             a.connect(feedly::Session::manual(&string())?)
         }
         #[cfg(windows)]

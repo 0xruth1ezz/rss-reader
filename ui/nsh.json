@@ -1,5 +1,6 @@
 {
   "id": "io.github.0xruth1ezz.rssreader",
   "name": "NetNewsWire",
-  "version": "0.5.0"
+  "singleInstance": true,
+  "version": "0.5.1"
 }

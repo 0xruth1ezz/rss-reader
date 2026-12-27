@@ -22,7 +22,8 @@ pub struct State {
     pub folder: Signal<String>,
     pub busy: Signal<bool>,
     pub login: Signal<bool>,
-    pub web: Signal<bool>,
+    pub web_profile: Signal<Option<String>>,
+    pub restoring: Signal<bool>,
     pub web_load: Signal<(u64, String)>,
     pub web_ready: Signal<bool>,
     pub web_notice: Signal<String>,
@@ -33,6 +34,14 @@ pub struct State {
 }
 impl State {
     pub fn new(db: Library) -> Self {
+        let profile = db.web_profile();
+        let status = match &profile {
+            Ok(Some(_)) => "正在恢复 Feedly 登录…".to_owned(),
+            Ok(None) => "就绪".to_owned(),
+            Err(error) => format!("无法恢复 Feedly 登录。{error}"),
+        };
+        let profile = profile.unwrap_or_default();
+        let restoring = profile.is_some();
         let a = Self {
             owner: Owner::current(),
             db: signal_with(Rc::new(db), SignalEquals::Never),
@@ -41,23 +50,32 @@ impl State {
             selection: signal_with(None, SignalEquals::Never),
             filter: signal(Filter::All),
             query: signal(String::new()),
-            status: signal("就绪".into()),
+            status: signal(status.clone()),
             adding: signal(false),
             editing: signal(None),
             draft: signal(String::new()),
             folder: signal(String::new()),
             busy: signal(false),
             login: signal(false),
-            web: signal(false),
+            web_profile: signal(profile),
+            restoring: signal(restoring),
             web_load: signal((0, String::new())),
             web_ready: signal(false),
-            web_notice: signal(String::new()),
+            web_notice: signal(status),
             web_generation: signal(0),
             web_attempt: signal(0),
             remote_add: signal(false),
             session: signal_with(None, SignalEquals::Never),
         };
         a.reload();
+        if restoring {
+            set_timeout(Duration::from_secs(30), move || {
+                if a.restoring.get_untracked() {
+                    a.restoring.set(false);
+                    a.web_message("未能确认 Feedly 登录。请打开网页检查连接或重新登录。");
+                }
+            });
+        }
         set_interval(Duration::from_secs(900), move || {
             if !a.login.get_untracked() {
                 a.refresh()
@@ -225,7 +243,7 @@ impl State {
         if self.busy.get_untracked() || self.login.get_untracked() {
             return;
         }
-        if self.web.get_untracked() {
+        if self.web_open() {
             self.refresh_web();
         }
         let feeds = self
@@ -277,18 +295,22 @@ impl State {
             failed
         ))
     }
-    pub fn open_web(self) {
+    pub fn web_open(self) -> bool {
+        self.web_profile.with_untracked(Option::is_some)
+    }
+    pub fn open_web(self) -> Result<()> {
         if self.busy.get_untracked() || self.session.with_untracked(Option::is_some) {
-            return;
+            return Ok(());
         }
-        if !self.web.get_untracked() {
+        if !self.web_open() {
             self.begin(false);
             self.web_generation.set(0);
             self.web_notice
                 .set("请登录 Feedly。确认账户和订阅后，网页将自动转入后台。".into());
-            self.web.set(true);
+            self.web_profile.set(Some(feedly::web::new_profile()?));
         }
         self.login.set(true);
+        Ok(())
     }
 
     fn web_message(self, message: &str) {
@@ -297,7 +319,7 @@ impl State {
     }
 
     pub fn refresh_web(self) {
-        if !self.web.get_untracked() || !self.web_ready.get_untracked() {
+        if !self.web_open() || !self.web_ready.get_untracked() {
             return;
         }
         let Ok(account) = self.db().account() else {
@@ -315,7 +337,7 @@ impl State {
         let attempt = self.web_attempt.get_untracked();
         self.owner.run(move || {
             set_timeout(Duration::from_secs(30), move || {
-                if self.web.get_untracked() && self.web_attempt.get_untracked() == attempt {
+                if self.web_open() && self.web_attempt.get_untracked() == attempt {
                     self.web_message("未收到可读取的文章，请打开 Feedly 网页检查登录或选择 All。已保留本地缓存。");
                 }
             });
@@ -323,9 +345,9 @@ impl State {
     }
 
     pub fn web_event(self, event: &NativeEvent) {
-        if !self.web.get_untracked() {
+        let Some(profile) = self.web_profile.get_untracked() else {
             return;
-        }
+        };
         match &*event.name {
             "generation" => {
                 if let Some(id) = event.data.as_u64() {
@@ -333,11 +355,15 @@ impl State {
                 }
             }
             "expired" => {
+                self.restoring.set(false);
                 self.web_ready.set(false);
                 self.web_attempt.update(|n| *n += 1);
                 self.web_message("Feedly 网页需要验证。请打开网页检查登录状态。");
             }
-            "failure" => self.web_message(event.data.as_str().unwrap_or("网页加载失败")),
+            "failure" => {
+                self.restoring.set(false);
+                self.web_message(event.data.as_str().unwrap_or("网页加载失败"));
+            }
             "need-profile" if event.data.as_u64() == Some(self.web_generation.get_untracked()) => {
                 self.web_message("正在等网页确认账户。若已登录，请点「重新载入」。")
             }
@@ -355,13 +381,18 @@ impl State {
                 if batch.generation != self.web_generation.get_untracked() {
                     return;
                 }
+                self.restoring.set(false);
                 let n = batch.entries.len();
-                if let Err(error) = self
-                    .db()
-                    .sync_web(&batch.user, &batch.feeds, &batch.entries)
+                if let Err(error) =
+                    self.db()
+                        .sync_reader(&profile, &batch.user, &batch.feeds, &batch.entries)
                 {
-                    self.disconnect();
-                    self.status.set(format!("已停止网页读取。{error}"));
+                    self.web_ready.set(false);
+                    if let Err(e) = self.disconnect() {
+                        self.web_message(&format!("无法断开 Feedly。{e}"));
+                    } else {
+                        self.status.set(format!("已停止网页读取。{error}"));
+                    }
                     return;
                 }
                 self.reload();
@@ -384,7 +415,7 @@ impl State {
                 } else {
                     self.web_message("已载入订阅，正在等 Feedly 网页载入近期文章。");
                 }
-                if just_signed_in && !batch.feeds.is_empty() {
+                if first && !batch.feeds.is_empty() {
                     self.refresh_web();
                 }
             }
@@ -406,7 +437,7 @@ impl State {
         self.authorize(async move { Ok(session) })
     }
     pub fn authorize(self, grant: impl Future<Output = Result<feedly::Session>> + 'static) {
-        if !self.login.get_untracked() || self.web.get_untracked() {
+        if !self.login.get_untracked() || self.web_open() {
             return;
         }
         self.login.set(false);
@@ -418,25 +449,29 @@ impl State {
             Ok(format!("已连接 Feedly，已同步最近 {n} 篇文章"))
         })
     }
-    pub fn disconnect(self) {
-        if self.web.get_untracked() {
+    pub fn disconnect(self) -> Result<()> {
+        if let Some(_profile) = self.web_profile.get_untracked() {
+            self.db().forget_profile()?;
+            #[cfg(windows)]
+            feedly::login::discard_on_close(_profile);
             self.login.set(false);
-            self.web.set(false);
+            self.web_profile.set(None);
+            self.restoring.set(false);
             self.web_ready.set(false);
             self.web_attempt.update(|n| *n += 1);
-            self.status
-                .set("已关闭 Feedly 网页，保留本机阅读缓存".into());
-            return;
+            self.status.set("已断开 Feedly，保留本机阅读缓存".into());
+            return Ok(());
         }
         if self.busy.get_untracked() {
-            return;
+            return Ok(());
         }
         self.session.set(None);
         if self.remote_add.get_untracked() {
             self.begin(false)
         }
         self.status
-            .set("已断开 Feedly，保留本机缓存与待同步更改".into())
+            .set("已断开 Feedly，保留本机缓存与待同步更改".into());
+        Ok(())
     }
     pub fn sync(self) {
         if let Some(session) = self.session.get_untracked() {
@@ -516,7 +551,7 @@ impl State {
                     self.db().delete(&k)?
                 } else {
                     self.db().forget()?;
-                    self.disconnect()
+                    self.disconnect()?
                 }
                 self.choose(Filter::All);
                 self.reload();

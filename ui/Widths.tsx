@@ -61,8 +61,7 @@ export function WidthEditor(p: { current: number[]; apply: (sizes: number[]) => 
           width: 460,
           padding: 24,
           gap: 18,
-          borderTopWidth: 3,
-          borderColor: tone().accent,
+          borderRadius: 13,
         }}
       >
         <Text style={{ color: tone().ink, fontSize: 20, fontWeight: "700" }}>设置栏宽</Text>
