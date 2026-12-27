@@ -1,0 +1,742 @@
+use crate::{
+    db::{Filter, Library},
+    feedly, local,
+    state::State,
+};
+use nsh_base::{button, input};
+use nsh_core::{
+    desktop::WindowAttributes,
+    element::{Position, desktop::window},
+    prelude::*,
+};
+
+const BG: AdaptiveColor = AdaptiveColor::rgb(0xffffff, 0x1d2026);
+const PANEL: AdaptiveColor = AdaptiveColor::rgb(0xf2f5f9, 0x171a20);
+const EDGE: AdaptiveColor = AdaptiveColor::rgb(0xdde3ea, 0x383d46);
+const INK: AdaptiveColor = AdaptiveColor::rgb(0x182336, 0xeceff6);
+const DIM: AdaptiveColor = AdaptiveColor::rgb(0x526477, 0xb0bbca);
+const BLUE: AdaptiveColor = AdaptiveColor::rgb(0x175cc1, 0x8dbdff);
+const SELECT: AdaptiveColor = AdaptiveColor::rgb(0xdceaff, 0x283e60);
+const ACCENT: AdaptiveColor = AdaptiveColor::rgb(0x135ec8, 0x245eb9);
+const WHITE: AdaptiveColor = AdaptiveColor::rgb(0xffffff, 0xffffff);
+const GOLD: AdaptiveColor = AdaptiveColor::rgb(0xad6200, 0xffc353);
+const GREEN: AdaptiveColor = AdaptiveColor::rgb(0x177640, 0x74d9a7);
+
+#[component]
+pub fn App() -> impl IntoElement {
+    let mut attrs = WindowAttributes::default();
+    attrs.min_size = Some(Some(size(px(980.), px(580.))));
+    window()
+        .id("main")
+        .title("NetNewsWire · Windows")
+        .restore_bounds(true)
+        .default_size(size(px(1260.), px(820.)))
+        .attributes(attrs)
+        .content(root)
+}
+
+#[cfg(not(test))]
+fn library() -> anyhow::Result<Library> {
+    let dirs = directories::ProjectDirs::from("io", "rss-reader", "NetNewsWire")
+        .ok_or_else(|| anyhow::anyhow!("无法定位本地目录"))?;
+    std::fs::create_dir_all(dirs.data_local_dir())?;
+    Library::open(&dirs.data_local_dir().join("library.sqlite"))
+}
+#[cfg(test)]
+fn library() -> anyhow::Result<Library> {
+    Library::open(std::path::Path::new(":memory:"))
+}
+
+fn root() -> AnyElement {
+    let db = match library() {
+        Ok(db) => db,
+        Err(e) => return text(format!("无法打开本地资料库：{e}")).into_element(),
+    };
+    let a = State::new(db);
+    on_key("ctrl+r", move |_| {
+        if !a.online.get_untracked() {
+            a.refresh()
+        }
+    });
+    on_key("ctrl+n", move |_| {
+        if !a.online.get_untracked() {
+            a.begin(true)
+        }
+    });
+    for (key, step) in [("alt+down", 1), ("alt+up", -1)] {
+        on_key(key, move |_| {
+            if !a.online.get_untracked() {
+                a.move_by(step)
+            }
+        });
+    }
+    view()
+        .flex_1()
+        .bg(BG)
+        .child(when(
+            move || !a.online.get(),
+            move || {
+                view()
+                    .flex_1()
+                    .child(when(
+                        move || a.adding.get(),
+                        move || dynamic(move || add_bar(a)),
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_1()
+                            .child(sidebar(a))
+                            .child(middle(a))
+                            .child(reader(a)),
+                    )
+            },
+        ))
+        .child(when(move || a.online.get(), move || feedly_page(a)))
+        .child(
+            view()
+                .h(px(30.))
+                .bg(PANEL)
+                .px_4()
+                .border_t_1()
+                .border_color(EDGE)
+                .items_center()
+                .flex_row()
+                .child(
+                    text(move || a.status.get())
+                        .number_of_lines(1)
+                        .text_color(DIM)
+                        .text_size(px(12.))
+                        .flex_1(),
+                )
+                .child(
+                    text(move || {
+                        if a.busy.get() {
+                            "正在处理…"
+                        } else {
+                            "NetNewsWire  /  Windows"
+                        }
+                    })
+                    .text_color(DIM)
+                    .text_size(px(11.)),
+                ),
+        )
+        .into_element()
+}
+
+fn action(label: &'static str, primary: bool, go: impl Fn() + 'static) -> AnyElement {
+    button()
+        .on_press(go)
+        .h(px(32.))
+        .px_3()
+        .rounded(px(6.))
+        .justify_center()
+        .items_center()
+        .bg(if primary { ACCENT } else { PANEL })
+        .hover(move |s| {
+            s.bg(if primary {
+                AdaptiveColor::rgb(0x094999, 0x3673d3)
+            } else {
+                EDGE
+            })
+        })
+        .active(|s| s.opacity(0.65))
+        .child(
+            text(label)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(13.))
+                .text_color(if primary { WHITE } else { INK }),
+        )
+        .into_element()
+}
+fn line_input(draft: Signal<String>, placeholder: &'static str, a: State) -> AnyElement {
+    input()
+        .value(move || draft.get())
+        .placeholder(placeholder)
+        .on_change(move |v: &str| draft.set(v.to_owned()))
+        .on_submit(move |_: &str| a.add())
+        .h(px(34.))
+        .flex_1()
+        .border_1()
+        .border_color(EDGE)
+        .bg(BG)
+        .text_color(INK)
+        .rounded(px(6.))
+        .px_3()
+        .into_element()
+}
+fn add_bar(a: State) -> AnyElement {
+    let edit = a.editing.get().is_some();
+    view()
+        .flex_row()
+        .items_center()
+        .h(px(60.))
+        .px_4()
+        .gap_2()
+        .border_b_1()
+        .border_color(EDGE)
+        .child(
+            text(if edit {
+                "编辑本地订阅"
+            } else {
+                "添加本地订阅"
+            })
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(INK),
+        )
+        .child(line_input(
+            a.draft,
+            if edit {
+                "订阅名称"
+            } else {
+                "输入网站或订阅源网址"
+            },
+            a,
+        ))
+        .child(
+            view()
+                .w(px(178.))
+                .flex_row()
+                .child(line_input(a.folder, "文件夹（可选）", a)),
+        )
+        .child(action(
+            if edit { "保存" } else { "订阅" },
+            true,
+            move || a.add(),
+        ))
+        .child(action("取消", false, move || a.begin(false)))
+        .into_element()
+}
+fn nav(
+    a: State,
+    f: Filter,
+    label: String,
+    icon: &'static str,
+    count: usize,
+    color: AdaptiveColor,
+) -> AnyElement {
+    let target = f.clone();
+    let active = move || a.filter.with(|v| *v == f);
+    button()
+        .h(px(35.))
+        .px_2()
+        .flex_row()
+        .gap_2()
+        .items_center()
+        .rounded(px(6.))
+        .bg(move || if active() { SELECT } else { PANEL })
+        .hover(|s| s.bg(EDGE))
+        .on_press(move || a.choose(target.clone()))
+        .child(
+            text(icon)
+                .font_family("Segoe MDL2 Assets")
+                .text_size(px(15.))
+                .text_color(color),
+        )
+        .child(
+            text(label)
+                .number_of_lines(1)
+                .flex_1()
+                .text_size(px(14.))
+                .text_color(INK),
+        )
+        .child(
+            text(if count > 0 {
+                count.to_string()
+            } else {
+                String::new()
+            })
+            .text_size(px(12.))
+            .text_color(DIM),
+        )
+        .into_element()
+}
+fn sidebar(a: State) -> AnyElement {
+    view()
+        .w(px(222.))
+        .bg(PANEL)
+        .border_r_1()
+        .border_color(EDGE)
+        .child(
+            view()
+                .h(px(62.))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .child(
+                    image(nsh_core::element::ImageSrc::rgba(
+                        64,
+                        64,
+                        include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")),
+                    ))
+                    .size(px(30.)),
+                )
+                .child(
+                    text("NetNewsWire")
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(INK),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .px_3()
+                .pb_3()
+                .child(action("＋ 添加订阅", true, move || a.begin(true)))
+                .child(action("刷新", false, move || a.refresh())),
+        )
+        .child(scroll().flex_1().child(dynamic(move || {
+            let feeds = a.feeds.get();
+            let count = feeds.iter().map(|f| f.unread).sum();
+            let mut items = vec![
+                nav(a, Filter::All, "全部文章".into(), "\u{e8a5}", 0, BLUE),
+                nav(a, Filter::Today, "今天".into(), "\u{e787}", 0, BLUE),
+                nav(a, Filter::Unread, "未读".into(), "\u{e91f}", count, BLUE),
+                nav(a, Filter::Starred, "星标".into(), "\u{e735}", 0, GOLD),
+            ];
+            for remote in [false, true] {
+                let color = if remote { GREEN } else { BLUE };
+                let section = if remote { "Feedly" } else { "本地订阅" };
+                items.push(view().h(px(12.)).into_element());
+                items.push(nav(
+                    a,
+                    Filter::Account(remote),
+                    section.into(),
+                    if remote { "\u{e753}" } else { "\u{e7f8}" },
+                    0,
+                    color,
+                ));
+                let mut group = String::new();
+                for feed in feeds.iter().filter(|f| f.remote == remote) {
+                    if group != feed.folder {
+                        group.clone_from(&feed.folder);
+                        let unread = feeds
+                            .iter()
+                            .filter(|f| f.remote == remote && f.folder == group)
+                            .map(|f| f.unread)
+                            .sum();
+                        items.push(nav(
+                            a,
+                            Filter::Folder(remote, group.clone()),
+                            group.clone(),
+                            "\u{e8b7}",
+                            unread,
+                            DIM,
+                        ));
+                    }
+                    items.push(
+                        view()
+                            .pl_2()
+                            .child(nav(
+                                a,
+                                Filter::Feed(feed.key.clone()),
+                                feed.name.clone(),
+                                if feed.error.is_empty() {
+                                    "\u{e8a1}"
+                                } else {
+                                    "\u{e7ba}"
+                                },
+                                feed.unread,
+                                if feed.error.is_empty() { color } else { GOLD },
+                            ))
+                            .into_element(),
+                    );
+                }
+                if remote {
+                    items.push(
+                        view()
+                            .pl_2()
+                            .pt_1()
+                            .self_start()
+                            .child(action("登录 / 同步 Feedly", false, move || {
+                                if !a.busy.get_untracked() {
+                                    a.online.set(true);
+                                    a.begin(false);
+                                    a.status.set("请在 Feedly 登录后点击同步".into())
+                                }
+                            }))
+                            .into_element(),
+                    );
+                }
+            }
+            view().px_2().children(items)
+        })))
+        .child(
+            view()
+                .flex_row()
+                .px_2()
+                .py_2()
+                .justify_between()
+                .border_t_1()
+                .border_color(EDGE)
+                .child(action("导入 OPML", false, move || a.opml(true)))
+                .child(action("导出", false, move || a.opml(false))),
+        )
+        .into_element()
+}
+fn stamp(ts: i64, long: bool) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| {
+            let t = dt.with_timezone(&chrono::Local);
+            let fmt = if long {
+                "%Y 年 %m 月 %d 日   %H:%M"
+            } else if t.date_naive() == chrono::Local::now().date_naive() {
+                "%H:%M"
+            } else {
+                "%m/%d"
+            };
+            t.format(fmt).to_string()
+        })
+        .unwrap_or_default()
+}
+fn row(a: State, pos: Position) -> AnyElement {
+    dynamic(move || {
+        let Some(item) = a.rows.with(|rows| rows.get(pos.index()).cloned()) else {
+            return view().into_element();
+        };
+        let id = item.id;
+        let selected = move || a.selection.with(|s| s.as_ref().is_some_and(|x| x.id == id));
+        button()
+            .h(px(114.))
+            .px_4()
+            .py_3()
+            .gap_1()
+            .border_b_1()
+            .border_color(EDGE)
+            .bg(move || if selected() { SELECT } else { BG })
+            .hover(|s| s.bg(PANEL))
+            .on_press(move || a.select(id))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(view().size(px(7.)).rounded(px(4.)).bg(if item.read {
+                        EDGE
+                    } else {
+                        BLUE
+                    }))
+                    .child(
+                        text(item.source)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if item.read { DIM } else { BLUE })
+                            .number_of_lines(1)
+                            .flex_1(),
+                    )
+                    .child(text(if item.star { "★" } else { "" }).text_color(GOLD))
+                    .child(
+                        text(stamp(item.date, false))
+                            .text_size(px(12.))
+                            .text_color(DIM),
+                    ),
+            )
+            .child(
+                text(item.title)
+                    .number_of_lines(2)
+                    .line_height(px(20.))
+                    .text_size(px(15.))
+                    .text_color(INK)
+                    .font_weight(if item.read {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::BOLD
+                    }),
+            )
+            .child(
+                text(item.body.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .number_of_lines(1)
+                    .text_size(px(13.))
+                    .text_color(DIM),
+            )
+            .into_element()
+    })
+}
+fn middle(a: State) -> AnyElement {
+    view()
+        .w(px(328.))
+        .border_r_1()
+        .border_color(EDGE)
+        .child(
+            view()
+                .px_3()
+                .py_3()
+                .gap_2()
+                .border_b_1()
+                .border_color(EDGE)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            text(move || format!("{} 篇文章", a.rows.with(Vec::len)))
+                                .flex_1()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(INK),
+                        )
+                        .child(action("全部已读", false, move || {
+                            let ids = a.rows.with_untracked(|rows| {
+                                rows.iter()
+                                    .filter(|r| !r.read)
+                                    .map(|r| r.id)
+                                    .collect::<Vec<_>>()
+                            });
+                            if ids.is_empty() {
+                                return;
+                            }
+                            let answer = nsh_base::alert_dialog()
+                                .title(format!("将当前列表的 {} 篇文章标为已读？", ids.len()))
+                                .cancel("cancel", "取消")
+                                .action("yes", "全部已读")
+                                .show();
+                            a.run(async move {
+                                if answer
+                                    .await
+                                    .is_ok_and(|r| r.action.as_deref() == Some("yes"))
+                                {
+                                    a.mark(&ids, false, true)
+                                }
+                                Ok(())
+                            });
+                        })),
+                )
+                .child(
+                    input()
+                        .value(move || a.query.get())
+                        .placeholder("搜索标题、来源和正文")
+                        .h(px(34.))
+                        .px_3()
+                        .rounded(px(7.))
+                        .bg(PANEL)
+                        .text_color(INK)
+                        .on_change(move |value: &str| {
+                            a.query.set(value.to_owned());
+                            a.search();
+                            a.list.scroll_to_offset(px(0.), false)
+                        }),
+                )
+                .child(dynamic(move || {
+                    let mut controls = vec![];
+                    if let Filter::Feed(key) = a.filter.get()
+                        && let Some(f) =
+                            a.feeds.with(|fs| fs.iter().find(|f| f.key == key).cloned())
+                    {
+                        if !f.error.is_empty() {
+                            controls.push(
+                                text(f.error.clone())
+                                    .text_color(GOLD)
+                                    .text_size(px(12.))
+                                    .number_of_lines(3)
+                                    .into_element(),
+                            )
+                        }
+                        if !f.remote {
+                            controls.push(
+                                view()
+                                    .flex_row()
+                                    .gap_2()
+                                    .self_start()
+                                    .child(action("编辑", false, move || a.edit(f.clone())))
+                                    .child(action("取消订阅", false, move || {
+                                        a.remove(Some(key.clone()))
+                                    }))
+                                    .into_element(),
+                            )
+                        }
+                    }
+                    controls
+                })),
+        )
+        .child(when(
+            move || a.rows.with(Vec::is_empty),
+            || {
+                text("暂无文章")
+                    .text_size(px(14.))
+                    .text_color(DIM)
+                    .self_center()
+                    .pt_4()
+            },
+        ))
+        .child(
+            list(move || a.rows.with(Vec::len), move |pos| row(a, pos))
+                .element_ref(&a.list)
+                .key_at(move |i| a.rows.with(|r| r[i].id))
+                .estimated_item_size(px(114.))
+                .flex_1(),
+        )
+        .into_element()
+}
+fn reader(a: State) -> AnyElement {
+    view()
+        .flex_1()
+        .child(dynamic(move || {
+            let Some(article) = a.selection.get() else {
+                let empty = a.feeds.with(Vec::is_empty);
+                return view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        text(if empty {
+                            "开始阅读"
+                        } else {
+                            "选择一篇文章"
+                        })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(25.))
+                        .text_color(INK),
+                    )
+                    .child(
+                        text(if empty {
+                            "添加网站、导入 OPML，或连接 Feedly。"
+                        } else {
+                            "使用 Alt + ↑ / ↓ 切换文章"
+                        })
+                        .text_color(DIM)
+                        .text_size(px(14.)),
+                    )
+                    .child(when(empty, move || {
+                        view()
+                            .flex_row()
+                            .gap_2()
+                            .pt_2()
+                            .child(action("添加订阅", true, move || a.begin(true)))
+                            .child(action("导入订阅", false, move || a.opml(true)))
+                    }))
+                    .into_element();
+            };
+            let id = article.id;
+            let byline = if article.byline.is_empty() {
+                stamp(article.date, true)
+            } else {
+                format!("{}    ·    {}", article.byline, stamp(article.date, true))
+            };
+            let url = article.url;
+            view()
+                .flex_1()
+                .child(
+                    view()
+                        .flex_row()
+                        .gap_1()
+                        .h(px(57.))
+                        .items_center()
+                        .px_3()
+                        .border_b_1()
+                        .border_color(EDGE)
+                        .child(action(
+                            if article.star {
+                                "★ 已星标"
+                            } else {
+                                "☆ 星标"
+                            },
+                            false,
+                            move || a.mark(&[id], true, !article.star),
+                        ))
+                        .child(action(
+                            if article.read {
+                                "标为未读"
+                            } else {
+                                "标为已读"
+                            },
+                            false,
+                            move || a.mark(&[id], false, !article.read),
+                        ))
+                        .child(view().flex_1())
+                        .child(action("A−", false, move || {
+                            a.zoom.update(|v| *v = (*v - 1).max(13))
+                        }))
+                        .child(action("A＋", false, move || {
+                            a.zoom.update(|v| *v = (*v + 1).min(30))
+                        }))
+                        .child(when(!url.is_empty(), move || {
+                            let url = url.clone();
+                            action("原文 ↗", false, move || {
+                                if let Ok(link) = local::web_url(&url) {
+                                    let answer = open_url(link.to_string());
+                                    a.run(async move {
+                                        anyhow::ensure!(answer.await, "无法打开浏览器");
+                                        Ok(())
+                                    });
+                                }
+                            })
+                        })),
+                )
+                .child(
+                    scroll().flex_1().element_ref(&a.page).child(
+                        view()
+                            .p(px(34.))
+                            .gap_4()
+                            .selectable(true)
+                            .child(
+                                text(article.source)
+                                    .text_color(BLUE)
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                text(article.title)
+                                    .text_size(px(28.))
+                                    .line_height(px(38.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(INK),
+                            )
+                            .child(text(byline).text_size(px(13.)).text_color(DIM))
+                            .child(view().h(px(1.)).bg(EDGE))
+                            .child(if !article.html.is_empty() {
+                                nsh_base::text_view()
+                                    .html(Some(SharedString::from(article.html)))
+                                    .selectable(true)
+                                    .gap_3()
+                                    .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
+                                        if local::web_url(&e.url).is_ok() {
+                                            drop(open_url(e.url.to_string()))
+                                        }
+                                    })
+                                    .text_color(INK)
+                                    .text_size(move || px(a.zoom.get() as f32))
+                                    .line_height(move || px(a.zoom.get() as f32 * 1.7))
+                                    .into_element()
+                            } else {
+                                text(if article.body.is_empty() {
+                                    "订阅源未提供正文。".into()
+                                } else {
+                                    article.body
+                                })
+                                .text_color(INK)
+                                .text_size(move || px(a.zoom.get() as f32))
+                                .line_height(move || px(a.zoom.get() as f32 * 1.7))
+                                .into_element()
+                            }),
+                    ),
+                )
+                .into_element()
+        }))
+        .into_element()
+}
+
+fn feedly_page(a: State) -> AnyElement {
+    let site = signal(String::from("正在打开 Feedly…"));
+    view().flex_1()
+        .child(view().flex_row().gap_2().h(px(58.)).items_center().px_3().border_b_1().border_color(EDGE)
+            .child(action("← 阅读器",false,move||if !a.busy.get_untracked(){a.online.set(false);a.status.set("就绪".into())}))
+            .child(action("后退",false,move||a.web.go_back()))
+            .child(action("重新载入",false,move||a.web.reload()))
+            .child(text(move||site.get()).flex_1().number_of_lines(1).text_color(DIM).text_size(px(13.)))
+            .child(action("清除本地缓存",false,move||a.remove(None)))
+            .child(action("同步到阅读器",true,move||a.sync())))
+        .child(text("通过 Feedly 网页登录。同步会下载最近文章并提交待同步的已读和星标更改。请在网页中管理订阅或退出账户。")
+            .text_size(px(13.)).text_color(DIM).px_4().py_2())
+        .child(web_view(feedly::HOME)
+            .allow_navigation(["feedly.com","*.feedly.com","accounts.google.com","appleid.apple.com","login.microsoftonline.com","www.facebook.com"])
+            .element_ref(&a.web).flex_1()
+            .on_navigation_state_change(move|n:&WebNavigation|{
+                site.set(url::Url::parse(&n.url).map(|u|u.origin().ascii_serialization()).unwrap_or_default());
+            }).on_error(move|_:&str|a.status.set("无法打开网页，请检查网络和 Edge WebView2 Runtime".into())))
+        .into_element()
+}

@@ -1,0 +1,36 @@
+[package]
+name = "netnewswire-windows"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[dependencies]
+nsh-core = "=0.11.1"
+nsh-base = { version = "=0.11.1", default-features = false }
+serde_json = "1"
+anyhow = "1"
+url = "2"
+feed-rs = "2"
+ureq = {version = "3", features = ["gzip"]}
+chrono = "0.4"
+html2text = "0.17"
+roxmltree = "0.21"
+rusqlite = { version = "0.37", features = ["bundled"] }
+scraper = { version = "0.24", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+directories = "6"
+nsh-platform-windows = { version = "=0.11.1", default-features = false, features = ["webview"] }
+
+[profile.release]
+opt-level = 1
+strip = true
+
+[dev-dependencies]
+tempfile = "3"
+nsh-testing = { version = "=0.11.1", default-features = false, features = ["live"] }
+nsh-engine = { version = "=0.11.1", default-features = false }
+
+[profile.dev]
+debug = 0
