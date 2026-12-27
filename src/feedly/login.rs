@@ -1,7 +1,7 @@
 //! The only WebView in the application is this short-lived nsh login control.
 //! Use a separate InPrivate profile. The browser never has access to native
 //! commands and never passes credentials through the UI's JSON event channel.
-use super::{LoginCheck, Session, at_feedly};
+use super::oauth::{Flow, Grant, Registration};
 use nsh_platform_windows::{
     ComponentContext, FocusDirection, NativeComponent, WindowPlacement,
     windows::{
@@ -9,7 +9,7 @@ use nsh_platform_windows::{
             Foundation::{E_FAIL, HWND, RECT},
             UI::WindowsAndMessaging::*,
         },
-        core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result, w},
+        core::{HSTRING, Interface, PCWSTR, PWSTR, Result, w},
     },
 };
 use serde_json::Value;
@@ -24,10 +24,10 @@ use std::{
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
-// One login dialog. Transfer just the opaque, origin-bound HTTP client between
+// One login dialog. Pass a single-use authorization grant between
 // the Windows UI thread and the nsh engine, consumed once or dropped on cancel.
-static PENDING: Mutex<Option<(u64, Session)>> = Mutex::new(None);
-pub fn take(ticket: u64) -> Option<Session> {
+static PENDING: Mutex<Option<(u64, Grant)>> = Mutex::new(None);
+pub fn take(ticket: u64) -> Option<Grant> {
     let mut slot = PENDING.lock().ok()?;
     if slot.as_ref()?.0 != ticket {
         return None;
@@ -60,7 +60,7 @@ pub fn create(cx: ComponentContext) -> Box<dyn NativeComponent> {
         window,
         controller: RefCell::new(None),
         ticket: NEXT.fetch_add(1, Ordering::Relaxed),
-        requesting: Cell::new(false),
+        flow: RefCell::new(None),
         started: Cell::new(false),
     });
     if window.is_none() {
@@ -73,7 +73,7 @@ struct Control {
     window: Option<HWND>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     ticket: u64,
-    requesting: Cell<bool>,
+    flow: RefCell<Option<Flow>>,
     started: Cell<bool>,
 }
 struct Login(Rc<Control>);
@@ -102,12 +102,6 @@ impl NativeComponent for Login {
         controller.is_some_and(|c| unsafe { c.MoveFocus(reason) }.is_ok())
     }
     fn set_prop(&mut self, _: &str, _: Option<&Value>) {}
-    fn command(&mut self, name: &str, _: &Value) {
-        if name == "authorize" && !self.0.requesting.replace(true) && self.0.authorize().is_err() {
-            self.0
-                .error("无法启动 WebView2 会话检查。请确认登录页已载入。");
-        }
-    }
 }
 
 impl Drop for Control {
@@ -155,7 +149,6 @@ fn allowed(url: &str) -> bool {
 
 impl Control {
     fn error(&self, message: &str) {
-        self.requesting.set(false);
         self.cx.emit("failure", message.into());
     }
     fn place(&self, c: &ICoreWebView2Controller, show: bool) -> Result<()> {
@@ -217,6 +210,11 @@ impl Control {
     }
     fn ready(self: &Rc<Self>, controller: ICoreWebView2Controller) -> Result<()> {
         let weak = Rc::downgrade(self);
+        let flow = Registration::configured()
+            .and_then(Flow::start)
+            .map_err(|_| E_FAIL)?;
+        let login_url = HSTRING::from(flow.url().as_str());
+        self.flow.replace(Some(flow));
         let mut token = 0;
         // SAFETY: callbacks run on the creating STA and hold weak references.
         unsafe {
@@ -252,11 +250,25 @@ impl Control {
                     if let Some(args) = args {
                         let mut uri = PWSTR::null();
                         args.Uri(&mut uri)?;
-                        if !allowed(&take_pwstr(uri)) {
+                        let uri = take_pwstr(uri);
+                        let Some(c) = nav.upgrade() else {
                             args.SetCancel(true)?;
-                            if let Some(c) = nav.upgrade() {
-                                c.error("该登录方式需要打开其他站点，请换一种登录方式")
-                            }
+                            return Ok(());
+                        };
+                        // Drop the borrow before consuming the one-shot flow.
+                        let callback = url::Url::parse(&uri).ok().filter(|url| {
+                            c.flow
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|flow| flow.is_callback(url))
+                        });
+                        if let Some(url) = callback {
+                            // Cancel before WebView2 can send the code to the redirect URI.
+                            args.SetCancel(true)?;
+                            c.complete(&url);
+                        } else if c.flow.borrow().is_none() || !allowed(&uri) {
+                            args.SetCancel(true)?;
+                            c.error("该登录方式需要打开其他站点，请换一种登录方式");
                         }
                     }
                     Ok(())
@@ -289,115 +301,27 @@ impl Control {
             )?;
             self.place(&controller, true)?;
             self.controller.replace(Some(controller));
-            // This is the sign-in link published on feedly.com/news-reader.
-            // /i/login expects a return from the identity provider.
-            web.Navigate(w!("https://feedly.com/i/back?gate=%2Fnews-reader"))
+            web.Navigate(&login_url)
         }
     }
 
-    // Only a press on the native consent button can initiate this operation.
-    fn authorize(self: &Rc<Self>) -> Result<()> {
-        let weak = Rc::downgrade(self);
-        // SAFETY: COM is used exclusively on this window's STA. The manager
-        // belongs to the InPrivate controller created above, not to Edge.
-        unsafe {
-            let web = self
-                .controller
-                .borrow()
-                .as_ref()
-                .ok_or(E_FAIL)?
-                .CoreWebView2()?;
-            if !at_feedly(&source(&web)?) {
-                return Err(E_FAIL.into());
+    fn complete(&self, url: &url::Url) {
+        let Some(flow) = self.flow.take() else { return };
+        let grant = match flow.finish(url) {
+            Ok(grant) => grant,
+            Err(error) => {
+                self.error(&error.to_string());
+                return;
             }
-            let manager = web.cast::<ICoreWebView2_2>()?.CookieManager()?;
-            let done = GetCookiesCompletedHandler::create(Box::new(move |status, list| {
-                let Some(c) = weak.upgrade() else {
-                    return Ok(());
-                };
-                if status.is_err() {
-                    c.error("WebView2 无法读取此次登录会话，未发出同步请求。");
-                    return Ok(());
-                }
-                if !source(&web).is_ok_and(|s| at_feedly(&s)) {
-                    c.error("登录页面已变化，请返回 Feedly 再确认");
-                    return Ok(());
-                }
-                let Some(list) = list else {
-                    c.error("WebView2 未提供会话列表，未发出同步请求。");
-                    return Ok(());
-                };
-                let mut check = LoginCheck::default();
-                let session = match client_for_login(&list, &mut check) {
-                    Ok(Some(session)) => session,
-                    Ok(None) => {
-                        c.error(check.failure());
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        c.error("WebView2 读取会话属性失败，未发出同步请求。");
-                        return Ok(());
-                    }
-                };
-                // Close the browser before the engine can start a sync.
-                let Some(controller) = c.controller.take() else {
-                    return Ok(());
-                };
-                if controller.Close().is_err() {
-                    c.error("未能关闭登录窗口，请取消后重试");
-                    return Ok(());
-                }
-                if let Ok(mut slot) = PENDING.lock() {
-                    *slot = Some((c.ticket, session));
-                    drop(slot);
-                    c.cx.emit("authorized", c.ticket.into());
-                }
-                Ok(())
-            }));
-            manager.GetCookies(w!("https://feedly.com/v3/"), &done)
-        }
+        };
+        // Navigation is already cancelled. Unmounting the nsh modal closes
+        // WebView2 outside its navigation callback, on the creating STA.
+        let Ok(mut slot) = PENDING.lock() else {
+            self.error("授权交接失败，请重试");
+            return;
+        };
+        *slot = Some((self.ticket, grant));
+        drop(slot);
+        self.cx.emit("authorized", self.ticket.into());
     }
-}
-
-fn client_for_login(
-    list: &ICoreWebView2CookieList,
-    check: &mut LoginCheck,
-) -> Result<Option<Session>> {
-    let session = Session::fresh();
-    let mut count = 0;
-    // SAFETY: the list is returned for exactly one HTTPS API origin in the
-    // private control. Each COM string is freed immediately by take_pwstr.
-    unsafe {
-        list.Count(&mut count)?;
-        for i in 0..count {
-            let item = list.GetValueAtIndex(i)?;
-            let mut p = PWSTR::null();
-            item.Domain(&mut p)?;
-            let domain = take_pwstr(p);
-            item.Path(&mut p)?;
-            let path = take_pwstr(p);
-            let mut secure = BOOL::default();
-            item.IsSecure(&mut secure)?;
-            item.Name(&mut p)?;
-            let name = take_pwstr(p);
-            if !check.consider(&name, &domain, &path, secure.as_bool()) {
-                continue;
-            }
-            let mut transient = BOOL::default();
-            item.IsSession(&mut transient)?;
-            let age = if transient.as_bool() {
-                None
-            } else {
-                let mut expires = 0.;
-                item.Expires(&mut expires)?;
-                Some(expires as i64 - chrono::Utc::now().timestamp())
-            };
-            item.Value(&mut p)?;
-            session.accept(&name, &take_pwstr(p), age);
-        }
-    }
-    if session.0.cookie_jar_lock().iter().next().is_none() {
-        return Ok(None);
-    }
-    Ok(Some(session))
 }

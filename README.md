@@ -4,7 +4,7 @@
 
 ## 开始使用
 
-支持 Windows 10 1809 及以上版本和 Windows 11，当前目标为 x64。Feedly 还需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
+支持 Windows 10 1809 及以上版本和 Windows 11，当前目标为 x64。Feedly 网页授权需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
 
 1. 将便携包完整解压，运行 `netnewswire-windows.exe`。若包内有 `WebView2Loader.dll`，请将它留在程序旁。
 2. 选择「添加订阅」，输入 RSS、Atom、JSON Feed 或支持自动发现的网站地址。可以输入文件夹名称，或稍后在文章列表上方编辑。
@@ -21,29 +21,50 @@
 | Ctrl + R | 刷新本地订阅和已连接的 Feedly 账户 |
 | Alt + ↑ / ↓ | 上一篇 / 下一篇 |
 
-## Feedly 原生同步（实验性）
+## Feedly 原生同步
 
-**已知限制**　仅凭网页登录状态无法验证 Feedly API 身份。使用登录标记单独请求 `/v3/profile` 时，接口返回 HTTP 401 并要求授权令牌。当前版本只尝试使用会话 Cookie，未提供 OAuth 授权流程，不能保证双向同步可用。
+**本仓库和便携包不含 Feedly 应用注册信息。** 未配置 OAuth 时，「登录 Feedly」会打开访问令牌输入框。配置了此应用的注册信息后才会打开 WebView2 授权窗口。0.3.0 已通过模拟测试，尚未用已注册的客户端验证真实授权和续期。
 
-如果登录窗口提示缺少 API 授权，可选「导入 OPML 到本地」，或在侧栏选择「导入 OPML」，打开自己从 Feedly 导出的 OPML 文件。导入后，应用会直接从订阅源获取文章，已读和星标保存在本机。
+| 连接方式 | 到期处理 |
+| --- | --- |
+| WebView2 完成 OAuth 授权并获得刷新令牌 | 在当前运行期间自动续期 |
+| OAuth 仅返回访问令牌 | 失效后需要重新登录 |
+| 手动输入 Feedly 签发的 API 访问令牌 | 失效后需要提供新的令牌 |
 
-WebView2 只用于登录。订阅列表、文章和操作按钮都在 nsh 三栏界面中。后续 HTTP 请求由 Rust 客户端发出，不需要打开网页或运行网页同步脚本。
+### 使用阅读器
 
-1. 在侧栏选择「登录 Feedly」，在独立的 InPrivate 窗口中完成登录。确认顶部显示 `https://feedly.com` 后，点击「登录完成，允许同步」。选择「取消」会关闭窗口，应用不会接收会话。
-2. 阅读器检查当前登录窗口是否有可用的会话 Cookie。若只有登录标记、设备、统计或人机验证数据，阅读器会在窗口中说明原因。若取得可用会话，窗口会关闭，原生客户端尝试验证账户。验证成功后才会下载订阅与文章并提交该账户的待同步操作。
-3. 连接期间，点击「同步 Feedly」可立即同步。点击「刷新」或按 Ctrl + R 会同时刷新本地订阅。阅读器每 15 分钟自动刷新。离线时对已读和星标的修改保留在本机，待下次成功同步时提交。
-4. 用「添加 Feedly 订阅」填写订阅源网址与文件夹名称。若找不到对应文件夹，应用会尝试在 Feedly 创建它。选中订阅后可用「从 Feedly 文件夹移除」。确认移除会修改远端文件夹并清除该源的本地缓存，仍有未提交的修改时会保留缓存。
-5. 「断开」会丢弃本机临时会话，保留已下载的文章和待同步操作。退出程序后再次连接需要重新登录。切换账户前，先同步需要保留的操作，再选择「清除 Feedly 缓存」。清除操作只删除本机 Feedly 缓存和待同步更改，不改变远端账户和本地 RSS 订阅。
+1. 点击侧栏「登录 Feedly」。授权模式下，在 Feedly 页面完成登录和授权后窗口自动关闭。手动模式下，在隐藏输入内容的字段里只填访问令牌，点击「连接并同步」。不要输入密码、Cookie、整个请求头或客户端密钥。
+2. 原生客户端首先验证账户，然后读取订阅和文章，再提交该账户待同步的已读和星标更改。侧栏显示能否自动续期。点击「同步 Feedly」立即同步，点击「刷新」或按 Ctrl + R 同时刷新本地订阅。每 15 分钟自动刷新一次。
+3. 添加 Feedly 订阅时请填写订阅源网址和文件夹。若文件夹不存在，客户端会尝试创建它。「从 Feedly 文件夹移除」会修改远端文件夹，确认后清除该源本地缓存。若仍有尚未提交的修改，客户端会保留缓存。
+4. 「断开」或退出程序会丢弃内存中的令牌，重新启动后需再次连接。已下载文章和待同步操作保留在本地。切换账户前先提交需要保留的修改，再选择「清除 Feedly 缓存」。清除只影响本机 Feedly 资料库。
+5. 没有可用授权时，可以选择「导入 OPML 到本地」。阅读器会直接从订阅源获取文章，已读和星标仅保存在本机。
 
-尚未通过 Windows 实机的端到端同步验证。部分身份提供商会限制嵌入式登录。遇到 401、403、跳转、登录页或账户不匹配时，客户端停止同步并提示原因，保留本地数据。此版本不包含 Feedly 客户端密钥，也不会更改账户权限。
+每次最多请求 4 页，每页最多 25 篇。每篇正文最多取 96,000 字节，并保留完整的 UTF-8 字符。只导入能匹配订阅列表的文章。同一订阅在多个文件夹中时显示首个文件夹。在其他客户端取消订阅不会自动删除这里的旧缓存。
 
-- 登录控件仅在用户确认后检查当前应用独立窗口中适用于 `https://feedly.com/v3/` 的 Secure Cookie。已知的统计、设备和人机验证 Cookie 会被排除。客户端仅在内存中保存会话，只访问上述 API 路径，不跟随重定向。不会读取系统浏览器的配置、密码或第三方登录站点的 Cookie。本地 RSS 请求使用独立的 HTTP 客户端。
-- 每次请求最近 4 页，每页最多 25 篇。每篇正文取前 96,000 字节并保留完整的 UTF-8 字符。只导入能匹配订阅列表的文章。同一订阅在多个文件夹中时显示首个文件夹。在其他客户端取消订阅不会自动删除此处的旧缓存。
+### 配置网页登录
+
+使用为本阅读器注册并获准使用的 Feedly OAuth 客户端。启动程序前在本机设置以下进程环境变量。未注册的示例值不能用于真实登录。
+
+| 变量 | 用途 |
+| --- | --- |
+| `FEEDLY_CLIENT_ID` | Feedly 为此应用签发的客户端 ID |
+| `FEEDLY_REDIRECT_URI` | 与注册值一致的完整回调地址，使用规范化 URL，不含用户名、查询参数和片段 |
+| `FEEDLY_CLIENT_SECRET` | 仅在服务方要求且允许本地使用时由私有运行环境提供。不要把密钥打包进桌面应用或提交到 Git |
+
+支持 HTTPS 回调、带显式端口的 HTTP 回环地址（127.0.0.1 或 [::1]）及 `io.github.0xruth1ezz.rssreader:/oauth/feedly`。WebView2 仅用于授权。客户端核对回调地址和一次性 state，在导航前拦截授权码，关闭弹窗，再由 Rust 客户端换取访问令牌。授权请求使用 PKCE S256。具体客户端是否支持 PKCE 和嵌入式登录取决于服务方配置，部分身份提供商会阻止内嵌登录。
+
+### 令牌与同步
+
+- 授权使用 `https://cloud.feedly.com/v3/auth/auth` 和 `/v3/auth/token`，申请订阅权限。令牌交换和续期请求不携带 API Bearer 请求头。应用不读取浏览器 Cookie、网页 localStorage 或其他程序的凭据。
+- 账户、订阅、文章和状态写入使用固定的 `https://api.feedly.com/v3/` 接口。Bearer 仅发往该 API，HTTP 客户端不跟随重定向。本地 RSS 下载使用独立的客户端。
+- 若获得刷新令牌，每次请求前会检查有效期，提前量取 60 秒和有效期 20% 中的较小值。若服务端未给出有效期，则在明确返回 401 时尝试续期。没有后台常驻的续期定时器。
+- 并发请求共享同一个会话。刷新令牌轮换后使用新值，响应未提供新值则沿用旧值。续期后核对身份，账户变化时中止。一次请求至多续期一次，收到明确的 401 才会重试原请求。403、限流、网络超时和服务器故障不会触发自动重发写入。
+- 刷新授权失效时停止同步并提示重新登录。未确认的已读和星标修改保留在 SQLite 中。令牌只在本次进程中使用，不写入 SQLite 或日志。
 
 ## 数据位置
 
 - SQLite 资料库位于 `%LOCALAPPDATA%\rss-reader\NetNewsWire\data\library.sqlite`。订阅链接和文章保存在本机，未单独加密。
-- WebView2 使用 `%LOCALAPPDATA%\rss-reader\NetNewsWire\cache\SignIn` 下的独立环境。升级自 0.1 的用户可能仍有旧的 `%LOCALAPPDATA%\io.github.0xruth1ezz.rssreader\WebView2` 目录，0.2 不会读取或删除它。请勿分享这些目录，备份或清理前请完全关闭应用。
+- WebView2 使用 `%LOCALAPPDATA%\rss-reader\NetNewsWire\cache\SignIn` 下的独立环境。升级自 0.1 的用户可能仍有旧的 `%LOCALAPPDATA%\io.github.0xruth1ezz.rssreader\WebView2` 目录，当前版本不会读取或删除它。请勿分享这些目录，备份或清理前请完全关闭应用。
 
 ## 从源码构建
 
@@ -54,7 +75,7 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 .\target\x86_64-pc-windows-msvc\release\netnewswire-windows.exe
 ```
 
-MSVC 版本静态链接 WebView2 Loader。使用 LLVM-MinGW 交叉编译的便携版依赖同目录下的 Microsoft x64 WebView2Loader.dll。两者都需要安装 WebView2 Runtime 才能访问 Feedly。
+MSVC 版本静态链接 WebView2 Loader。使用 LLVM-MinGW 交叉编译的便携版依赖同目录下的 Microsoft x64 WebView2Loader.dll。两者都需要安装 WebView2 Runtime 才能打开 OAuth 登录窗口。
 
 ## 测试
 
@@ -63,7 +84,7 @@ cargo fmt --check
 cargo test --locked
 ```
 
-Rust 测试使用临时数据库、本机 HTTP 测试源和 nsh Headless 驱动。Feedly 测试使用虚构的 Cookie 和内存中的 HTTP 响应，检查请求范围、分页、订阅变更、标记提交、会话失效和缓存保留。测试不会连接真实账户。
+Rust 测试使用临时数据库、本机 HTTP 测试源和 nsh Headless 驱动。Feedly 使用内存中的模拟 HTTP 服务及虚构凭据，检查回调校验、授权码交换、Bearer 请求范围、续期、令牌轮换、并发、身份变化、失败重试和缓存保留。测试不会连接真实账户，也不会启动真实 WebView2。
 
 ## 实现与来源
 
@@ -71,7 +92,9 @@ Rust 测试使用临时数据库、本机 HTTP 测试源和 nsh Headless 驱动�
 - `src/state.rs` 协调界面、异步网络操作、OPML 和刷新。
 - `src/db.rs` 保存订阅、文章和待确认的状态更新。
 - `src/local.rs` 处理订阅发现、解析、正文过滤和 OPML。
-- `src/feedly/login.rs` 实现 Windows 登录控件和临时会话交接。
+- `src/feedly/login.rs` 实现 Windows 登录控件和一次性授权码交接。
+- `src/feedly/oauth.rs` 负责 OAuth 授权、PKCE 和令牌交换。
+- `src/feedly/session.rs` 管理会话、过期检查、自动续期和有限重试。
 - `src/feedly.rs` 实现原生 HTTP 客户端和同步。接口字段和标记语义参考 [NetNewsWire 的 Feedly 模块](https://github.com/Ranchero-Software/NetNewsWire/tree/main/Modules/Account/Sources/Account/Feedly)。原项目许可见 [LICENSE-NetNewsWire](LICENSE-NetNewsWire)。
 
 当前实现覆盖核心阅读流程，尚未实现上游的全部功能。

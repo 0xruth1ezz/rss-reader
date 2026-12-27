@@ -24,7 +24,6 @@ pub struct State {
     pub login: Signal<bool>,
     pub remote_add: Signal<bool>,
     session: Signal<Option<feedly::Session>>,
-    pub web: ElementRef,
     pub list: ElementRef,
     pub page: ElementRef,
     pub zoom: Signal<i32>,
@@ -48,7 +47,6 @@ impl State {
             login: signal(false),
             remote_add: signal(false),
             session: signal_with(None, SignalEquals::Never),
-            web: element_ref(),
             list: element_ref(),
             page: element_ref(),
             zoom: signal(17),
@@ -294,12 +292,20 @@ impl State {
     pub fn cached(self) -> bool {
         self.db().account().is_ok()
     }
+    pub fn renewable(self) -> bool {
+        self.session
+            .with(|session| session.as_ref().is_some_and(feedly::Session::renewable))
+    }
     pub fn connect(self, session: feedly::Session) {
+        self.authorize(async move { Ok(session) })
+    }
+    pub fn authorize(self, grant: impl Future<Output = Result<feedly::Session>> + 'static) {
         if !self.login.get_untracked() {
             return;
         }
         self.login.set(false);
         self.start("正在验证 Feedly 账户并同步…", async move {
+            let session = grant.await?;
             let n = feedly::sync(self.db(), session.clone()).await?;
             self.session.set(Some(session));
             self.choose(Filter::Account(true));

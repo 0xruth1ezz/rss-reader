@@ -317,7 +317,19 @@ fn sidebar(a: State) -> AnyElement {
                     let connected = a.connected();
                     let mut actions = view().pl_2().pt_1();
                     if connected {
+                        let status = if a.renewable() {
+                            "已连接 · 自动续期"
+                        } else {
+                            "已连接 · 到期需重新授权"
+                        };
                         actions = actions
+                            .child(
+                                text(status)
+                                    .text_size(px(12.))
+                                    .text_color(DIM)
+                                    .px_2()
+                                    .py_1(),
+                            )
                             .child(
                                 view()
                                     .flex_row()
@@ -748,8 +760,10 @@ fn reader(a: State) -> AnyElement {
 }
 
 fn login_dialog(a: State) -> AnyElement {
-    let site = signal("正在打开 Feedly…".to_owned());
+    let oauth = feedly::registration_available();
+    let manual = signal(!oauth);
     let message = signal(String::new());
+    let site = signal("正在连接授权服务…".to_owned());
     let header = view()
         .flex_row()
         .items_center()
@@ -761,79 +775,103 @@ fn login_dialog(a: State) -> AnyElement {
                 .text_color(INK),
         )
         .child(
-            text(move || site.get())
-                .number_of_lines(1)
-                .text_color(DIM)
-                .text_size(px(13.))
-                .flex_1(),
-        );
-    let login = native(feedly::LOGIN_COMPONENT)
-        .flex_1()
-        .focusable(true)
-        .element_ref(&a.web)
-        .on_native_event(move |event: &NativeEvent| match &*event.name {
-            "origin" => {
-                site.set(event.data.as_str().unwrap_or_default().to_owned());
-                message.set(String::new());
-            }
-            "failure" => message.set(event.data.as_str().unwrap_or("无法登录").to_owned()),
-            "authorized" => {
-                #[cfg(windows)]
-                if let Some(session) = event.data.as_u64().and_then(feedly::login::take) {
-                    a.connect(session)
+            text(move || {
+                if manual.get() {
+                    String::new()
+                } else {
+                    site.get()
                 }
-            }
-            _ => {}
-        });
-    let confirm = action("登录完成，允许同步", true, move || {
-        if feedly::at_feedly(&site.get_untracked()) {
-            a.web.command("authorize", serde_json::Value::Null)
-        } else {
-            message.set("请先完成登录并返回 feedly.com".into())
-        }
-    });
-    let actions = view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(
-            text(move || message.get())
-                .text_size(px(13.))
-                .text_color(GOLD)
-                .flex_1(),
+            })
+            .number_of_lines(1)
+            .text_color(DIM)
+            .text_size(px(13.))
+            .flex_1(),
         )
-        .child(action("取消", false, move || a.login.set(false)))
-        .child(confirm);
-    let notice = "确认后，阅读器只在内存中使用会话，同步文章并提交已读和星标更改。Feedly 可能另需 API 授权。";
+        .child(when(oauth, move || {
+            dynamic(move || {
+                let label = if manual.get() {
+                    "使用网页登录"
+                } else {
+                    "使用访问令牌"
+                };
+                action(label, false, move || {
+                    message.set(String::new());
+                    manual.update(|v| *v = !*v);
+                })
+            })
+        }))
+        .child(action("取消", false, move || a.login.set(false)));
+    let notice = move || {
+        if manual.get() {
+            "令牌只在本次运行期间使用。到期后请重新授权。"
+        } else {
+            "授权完成后会自动关闭窗口，并同步订阅、文章、已读和星标。"
+        }
+    };
     let panel = view()
-        .h(percentage(0.92))
         .w(percentage(0.78))
+        .h(move || {
+            if manual.get() {
+                percentage(0.65)
+            } else {
+                percentage(0.92)
+            }
+        })
         .bg(BG)
         .rounded(px(10.))
         .p_4()
         .gap_2()
         .child(header)
-        .child(login)
-        .child(text(notice).text_color(DIM).text_size(px(13.)))
         .child(when(
-            move || !message.with(String::is_empty),
+            move || !manual.get(),
             move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(action("导入 OPML 到本地", false, move || {
-                        a.login.set(false);
-                        a.opml(true);
-                    }))
-                    .child(
-                        text("仅导入订阅，不会与 Feedly 同步。")
-                            .text_size(px(12.))
-                            .text_color(DIM),
-                    )
+                native(feedly::LOGIN_COMPONENT)
+                    .flex_1()
+                    .focusable(true)
+                    .on_native_event(move |event: &NativeEvent| match &*event.name {
+                        "origin" => {
+                            site.set(event.data.as_str().unwrap_or_default().to_owned());
+                        }
+                        "failure" => {
+                            message.set(event.data.as_str().unwrap_or("无法登录").to_owned())
+                        }
+                        "authorized" => {
+                            #[cfg(windows)]
+                            if let Some(grant) = event.data.as_u64().and_then(feedly::login::take) {
+                                a.authorize(async move {
+                                    blocking(move || feedly::redeem(grant)).await?
+                                });
+                            }
+                        }
+                        _ => {}
+                    })
             },
         ))
-        .child(actions);
+        .child(when(
+            move || manual.get(),
+            move || token_entry(a, message, oauth),
+        ))
+        .child(text(notice).text_color(DIM).text_size(px(13.)))
+        .child(
+            text(move || message.get())
+                .text_color(GOLD)
+                .text_size(px(13.)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .items_center()
+                .child(action("导入 OPML 到本地", false, move || {
+                    a.login.set(false);
+                    a.opml(true);
+                }))
+                .child(
+                    text("仅导入订阅，不会与 Feedly 同步。")
+                        .text_size(px(12.))
+                        .text_color(DIM),
+                ),
+        );
     nsh_base::dialog()
         .auto_focus(false)
         .on_cancel(move || a.login.set(false))
@@ -844,6 +882,52 @@ fn login_dialog(a: State) -> AnyElement {
                 .justify_center()
                 .bg(rgba(0x10172688))
                 .child(panel),
+        )
+        .into_element()
+}
+
+fn token_entry(a: State, message: Signal<String>, oauth: bool) -> AnyElement {
+    let token = signal_with(zeroize::Zeroizing::new(String::new()), SignalEquals::Never);
+    let submit = move || match token.with_untracked(|s| feedly::Session::manual(s)) {
+        Ok(session) => {
+            token.set(zeroize::Zeroizing::new(String::new()));
+            a.connect(session);
+        }
+        Err(error) => message.set(error.to_string()),
+    };
+    let help = if oauth {
+        "使用 Feedly 为你签发的 API 访问令牌。"
+    } else {
+        "此安装尚未配置 Feedly OAuth。可使用已有的 Feedly API 访问令牌，或导入 OPML。"
+    };
+    view()
+        .flex_1()
+        .justify_center()
+        .gap_3()
+        .child(text(help).text_color(INK).text_size(px(14.)))
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .items_center()
+                .child(
+                    input()
+                        .masked(true)
+                        .placeholder("Feedly API 访问令牌")
+                        .on_change(move |value: &str| {
+                            token.set(zeroize::Zeroizing::new(value.to_string()))
+                        })
+                        .on_submit(move |_: &str| submit())
+                        .h(px(36.))
+                        .flex_1()
+                        .border_1()
+                        .border_color(EDGE)
+                        .rounded(px(6.))
+                        .px_3()
+                        .text_color(INK)
+                        .bg(BG),
+                )
+                .child(action("连接并同步", true, submit)),
         )
         .into_element()
 }

@@ -15,7 +15,10 @@ use ureq::{Error, config::Config, http::Uri};
 struct Loopback;
 impl Resolver for Loopback {
     fn resolve(&self, uri: &Uri, _: &Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, Error> {
-        assert_eq!(uri.host(), Some("feedly.com"));
+        assert!(matches!(
+            uri.host(),
+            Some("api.feedly.com" | "cloud.feedly.com")
+        ));
         let mut addresses = self.empty();
         addresses.push("127.0.0.1:443".parse().unwrap());
         Ok(addresses)
@@ -31,7 +34,10 @@ impl Connector for Server {
     type Out = Exchange;
     fn connect(&self, d: &ConnectionDetails, _: Option<()>) -> Result<Option<Exchange>, Error> {
         assert_eq!(d.uri.scheme_str(), Some("https"));
-        assert_eq!(d.uri.host(), Some("feedly.com"));
+        assert!(matches!(
+            d.uri.host(),
+            Some("api.feedly.com" | "cloud.feedly.com")
+        ));
         let response = self
             .responses
             .lock()
@@ -93,18 +99,27 @@ fn ok(data: Value) -> String {
         &data.to_string(),
     )
 }
-fn client(replies: Vec<String>) -> (Session, Requests) {
+fn transport(replies: Vec<String>) -> (ureq::Agent, Requests) {
     let requests = Requests::default();
     let server = Server {
         responses: Mutex::new(replies.into()),
         requests: requests.clone(),
     };
-    let config = Session::fresh().0.config().clone();
+    let config = Session::agent().config().clone();
     assert!(config.https_only());
     assert_eq!(config.max_redirects(), 0);
-    let session = Session(ureq::Agent::with_parts(config, server, Loopback));
-    assert!(session.accept("test_login", "synthetic", None));
-    (session, requests)
+    (ureq::Agent::with_parts(config, server, Loopback), requests)
+}
+fn client(replies: Vec<String>) -> (Session, Requests) {
+    let (agent, calls) = transport(replies);
+    (
+        Session::new(
+            agent,
+            None,
+            oauth::Tokens::access_only("synthetic").unwrap(),
+        ),
+        calls,
+    )
 }
 
 #[test]
@@ -145,10 +160,10 @@ fn native_session_downloads_pages_without_a_webview() {
     assert!(calls[2].contains("streamId=user%2Fdemo%2Fcategory%2Fglobal.all"));
     assert!(calls[3].contains("&continuation=a%2Bb%26x%3D1 "));
     for call in calls.iter() {
-        assert!(
-            call.to_lowercase()
-                .contains("\r\ncookie: test_login=synthetic\r\n")
-        );
+        let headers = call.to_ascii_lowercase();
+        assert!(headers.contains("\r\nauthorization: bearer synthetic\r\n"));
+        assert!(headers.contains("\r\nhost: api.feedly.com\r\n"));
+        assert!(!headers.contains("\r\ncookie:"));
     }
 }
 
@@ -157,49 +172,43 @@ fn unauthorized_and_redirects_stop_the_session() {
     for reply in [
         response("302 Found", "Location: https://example.test/", ""),
         response("401 Unauthorized", "Content-Type: application/json", "{}"),
-        response("403 Forbidden", "Content-Type: application/json", "{}"),
         response("200 OK", "Content-Type: text/html", "<html>Log in</html>"),
         ok(json!({"errorCode":"401"})),
-        ok(json!({"errorCode":403})),
         ok(json!({"id":"different"})),
     ] {
         let (api, calls) = client(vec![reply]);
         assert!(verify(&api, "demo").unwrap_err().is::<AuthRequired>());
         assert_eq!(calls.lock().unwrap().len(), 1);
     }
-    for status in [429, 500, 503] {
+    for status in [403, 429, 500, 503] {
         assert!(!check_status(status).unwrap_err().is::<AuthRequired>())
     }
 }
 
 #[test]
 fn only_the_exact_origin_and_api_scope_are_accepted() {
-    assert!(at_feedly("https://feedly.com/i/login"));
+    assert!(at_api(
+        &Url::parse("https://api.feedly.com/v3/profile").unwrap()
+    ));
     for url in [
-        "http://feedly.com/",
-        "https://example.test@feedly.com/",
-        "https://feedly.com.example.test/",
-        "https://feedly.com:9443/",
-        "https://accounts.google.com/",
-        "https://cloud.feedly.com/",
+        "http://api.feedly.com/v3/profile",
+        "https://api.feedly.com:444/v3/profile",
+        "https://other@api.feedly.com/v3/profile",
+        "https://cloud.feedly.com/v3/profile",
+        "https://api.feedly.com.other.test/v3/profile",
+        "https://api.feedly.com/other",
     ] {
-        assert!(!at_feedly(url));
+        assert!(!at_api(&Url::parse(url).unwrap()));
     }
-    assert!(in_api_scope("feedly.com", "/", true));
-    assert!(in_api_scope(".feedly.com", "/v3", true));
-    assert!(!in_api_scope("feedly.com", "/i/", true));
-    assert!(!in_api_scope("feedly.com", "/", false));
-    assert!(!in_api_scope("accounts.google.com", "/", true));
-    assert!(!in_api_scope(".example.feedly.com", "/", true));
-    let (api, _) = client(vec![]);
-    assert!(!api.accept("expired", "test", Some(0)));
-    assert!(!api.accept("bad\r\n", "test", None));
-    assert!(!api.accept("name", "other; Path=/", None));
-    let jar = api.0.cookie_jar_lock();
-    assert!(jar.get("feedly.com", "/v3/", "test_login").is_some());
-    assert!(jar.get("feedly.com", "/", "test_login").is_none());
-    assert!(jar.get("example.test", "/v3/", "test_login").is_none());
-    assert!(Session::fresh().0.cookie_jar_lock().iter().next().is_none());
+    for bad in [
+        "",
+        "Bearer not-a-token",
+        "header\r\nvalue",
+        "x;cookie",
+        "https://example.test",
+    ] {
+        assert!(Session::manual(bad).is_err());
+    }
     assert!(
         Request::Subscribe {
             folder: "..",
@@ -214,7 +223,7 @@ fn only_the_exact_origin_and_api_scope_are_accepted() {
     }
     .url()
     .unwrap();
-    assert!(at_feedly(url.as_str()) && url.query().is_none() && url.fragment().is_none());
+    assert!(at_api(&url) && url.query().is_none() && url.fragment().is_none());
     assert_eq!(url.path().split('/').count(), 5);
 }
 
@@ -302,69 +311,405 @@ fn expired_session_returns_to_native_controls_and_keeps_the_article() {
     app.wait_for("Offline copy").unwrap();
 }
 
-#[test]
-fn browser_markers_and_auxiliary_cookies_never_enter_the_client() {
-    let mut check = LoginCheck::default();
-    assert!(check.failure().contains("未返回"));
-    for name in [
-        "intercom-device-id-test",
-        "cf_clearance",
-        "__cf_bm",
-        "g_state",
-        "mp_synthetic_mixpanel",
-        "_ga",
-    ] {
-        assert!(!check.consider(name, ".feedly.com", "/", true));
+use oauth::{Flow, Registration, Tokens};
+use std::time::Instant;
+
+const CALLBACK: &str = "https://reader.example.test/oauth/feedly";
+fn registration() -> Registration {
+    Registration::new(
+        "reader-test".into(),
+        CALLBACK.into(),
+        Some("synthetic-app-secret".into()),
+    )
+    .unwrap()
+}
+fn flow_and_state() -> (Flow, String) {
+    let flow = Flow::start(registration()).unwrap();
+    let state = flow
+        .url()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    (flow, state)
+}
+fn payload(call: &str) -> Value {
+    serde_json::from_str(call.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+fn who() -> String {
+    ok(json!({"id":"demo"}))
+}
+fn denied() -> String {
+    response("401 Unauthorized", "Content-Type: application/json", "{}")
+}
+fn expiring(replies: Vec<String>, due: bool) -> (Session, Requests) {
+    let (http, calls) = transport(replies);
+    let mut t = Tokens::access_only("access-initial").unwrap();
+    t.refresh = Some(zeroize::Zeroizing::new("refresh-initial".into()));
+    t.subject = Some("demo".into());
+    if due {
+        t.renew_at = Some(Instant::now());
     }
-    assert!(check.failure().contains("辅助数据"));
-    for secure in [false, true] {
-        assert!(!check.consider("feedly.authed", "feedly.com", "/", secure));
-    }
-    assert!(check.failure().contains("网页登录标记"));
-    assert!(!check.candidate);
+    (Session::new(http, Some(registration()), t), calls)
+}
+fn assert_exchange(call: &str, kind: &str) {
+    let headers = call.split_once("\r\n\r\n").unwrap().0.to_ascii_lowercase();
+    assert!(headers.starts_with("post /v3/auth/token "));
+    assert!(headers.contains("\r\nhost: cloud.feedly.com"));
+    assert!(!headers.contains("authorization:") && !headers.contains("cookie:"));
+    let data = payload(call);
+    assert_eq!(data["grant_type"], kind);
+    assert_eq!(data["client_id"], "reader-test");
+    assert_eq!(data["client_secret"], "synthetic-app-secret");
+}
+fn assert_bearer(call: &str, expected: &str) {
+    let headers = call.split_once("\r\n\r\n").unwrap().0.to_ascii_lowercase();
+    assert!(headers.contains("\r\nhost: api.feedly.com"));
+    assert!(
+        headers
+            .lines()
+            .any(|line| line == format!("authorization: bearer {expected}"))
+    );
+    assert!(!headers.contains("cookie:"));
+    assert!(!call.contains("refresh-initial") && !call.contains("synthetic-app-secret"));
 }
 
 #[test]
-fn bad_scope_and_unusable_values_have_different_messages() {
-    let mut check = LoginCheck::default();
-    assert!(!check.consider("test", "feedly.com", "/", false));
-    assert!(!check.consider("test", "feedly.com", "/i", true));
-    assert!(!check.consider("test", "example.test", "/", true));
-    assert!(check.failure().contains("安全要求"));
-    assert!(check.consider("test", "feedly.com", "/v3/", true));
-    assert!(check.failure().contains("已过期"));
-}
-
-#[test]
-fn token_required_reports_the_cause_without_echoing_response_fields() {
-    let data = json!({"errorCode":"401","errorMessage":"must provide authorization token","details":"PRIVATE_TEST"});
-    for reply in [
-        response(
-            "401 Unauthorized",
-            "Content-Type: application/json",
-            &data.to_string(),
+fn authorization_code_exchange_binds_state_pkce_and_account() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let (flow, state) = flow_and_state();
+    let auth = flow.url();
+    assert_eq!(auth.host_str(), Some("cloud.feedly.com"));
+    assert_eq!(auth.path(), "/v3/auth/auth");
+    assert!(!auth.as_str().contains("secret"));
+    let params = auth
+        .query_pairs()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(params["code_challenge_method"], "S256");
+    assert_eq!(params["response_type"], "code");
+    assert_eq!(params["redirect_uri"], CALLBACK);
+    assert_ne!(state, flow_and_state().1);
+    let redirect = Url::parse(&format!("{CALLBACK}?state={state}&code=one%2Buse")).unwrap();
+    let grant = flow.finish(&redirect).unwrap();
+    let (http, calls) = transport(vec![
+        ok(
+            json!({"access_token":"new-access","refresh_token":"new-refresh","id":"demo","expires_in":"3600","token_type":"Bearer"}),
         ),
-        ok(data),
+        who(),
+    ]);
+    let api = grant.redeem(http).unwrap();
+    assert!(api.renewable());
+    assert_eq!(profile(&api).unwrap(), "demo");
+    let calls = calls.lock().unwrap();
+    assert_exchange(&calls[0], "authorization_code");
+    let body = payload(&calls[0]);
+    assert_eq!(body["code"], "one+use");
+    assert_eq!(body["redirect_uri"], CALLBACK);
+    let verifier = body["code_verifier"].as_str().unwrap();
+    assert_eq!(
+        URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
+        params["code_challenge"]
+    );
+    assert_bearer(&calls[1], "new-access");
+}
+
+#[test]
+fn invalid_redirects_never_produce_a_grant() {
+    for url in [
+        "http://reader.example.test/callback",
+        "https://foo@reader.example.test/callback",
+        "javascript:alert(1)",
+        "https://reader.example.test/oauth?code=bad",
+        "https://reader.example.test/oauth#fragment",
     ] {
-        let (api, requests) = client(vec![reply]);
-        let error = profile(&api).unwrap_err();
-        assert!(error.is::<AuthRequired>());
-        let display = error.to_string();
-        assert!(display.contains("授权令牌") && display.contains("401"));
-        assert!(!display.contains("PRIVATE_TEST"));
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(Registration::new("test".into(), url.into(), None).is_err())
     }
-    for text in [
-        "<html>PRIVATE_TEST</html>",
-        r#"{"errorMessage":"PRIVATE_TEST"}"#,
+    assert!(
+        Registration::new(
+            "test".into(),
+            "http://127.0.0.1:19090/callback".into(),
+            None
+        )
+        .is_ok()
+    );
+    for template in [
+        "https://reader.example.test.evil.test/oauth/feedly?code=x&state=STATE",
+        "https://reader.example.test/oauth/feedly/extra?code=x&state=STATE",
+        "https://reader.example.test/oauth/feedly?code=x&state=wrong",
+        "https://reader.example.test/oauth/feedly?code=x",
+        "https://reader.example.test/oauth/feedly?code=x&state=STATE&state=STATE",
+        "https://reader.example.test/oauth/feedly?code=x&code=y&state=STATE",
+        "https://reader.example.test/oauth/feedly?code=x&state=STATE#access_token=bad",
+        "https://reader.example.test/oauth/feedly?state=STATE&error=access_denied",
+        "https://reader.example.test/oauth/feedly?state=STATE&access_token=bad",
     ] {
-        let (api, _) = client(vec![response(
-            "401 Unauthorized",
-            "Content-Type: application/json",
-            text,
-        )]);
-        let error = profile(&api).unwrap_err().to_string();
-        assert!(error.contains("401"));
-        assert!(!error.contains("PRIVATE_TEST") && !error.contains("授权令牌"));
+        let (flow, state) = flow_and_state();
+        assert!(
+            flow.finish(&Url::parse(&template.replace("STATE", &state)).unwrap())
+                .is_err()
+        )
+    }
+}
+
+#[test]
+fn refreshes_before_use_and_preserves_then_rotates_refresh_token() {
+    let (api, calls) = expiring(
+        vec![
+            ok(json!({"access_token":"second","expires_in":300})),
+            who(),
+            denied(),
+            ok(json!({"access_token":"third","refresh_token":"rotated","expires_in":200})),
+            who(),
+            ok(json!({"errorCode":"401"})),
+            ok(json!({"access_token":"fourth","expires_in":"100"})),
+            who(),
+        ],
+        true,
+    );
+    for _ in 0..3 {
+        profile(&api).unwrap();
+    }
+    let calls = calls.lock().unwrap();
+    for (index, expected) in [
+        (0, "refresh-initial"),
+        (3, "refresh-initial"),
+        (6, "rotated"),
+    ] {
+        assert_exchange(&calls[index], "refresh_token");
+        assert_eq!(payload(&calls[index])["refresh_token"], expected);
+    }
+    assert_bearer(&calls[1], "second");
+    assert_bearer(&calls[4], "third");
+    assert_bearer(&calls[7], "fourth");
+}
+
+#[test]
+fn only_one_renewal_for_two_racing_jobs() {
+    let (api, calls) = expiring(
+        vec![
+            ok(json!({"access_token":"fresh","refresh_token":"rotated","expires_in":300})),
+            who(),
+            who(),
+        ],
+        true,
+    );
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let runs: Vec<_> = (0..2)
+        .map(|_| {
+            let api = api.clone();
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                profile(&api).unwrap()
+            })
+        })
+        .collect();
+    for r in runs {
+        assert_eq!(r.join().unwrap(), "demo")
+    }
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_exchange(&calls[0], "refresh_token");
+    for call in &calls[1..] {
+        assert_bearer(call, "fresh")
+    }
+}
+
+#[test]
+fn write_replay_requires_a_verified_account_and_an_explicit_401() {
+    let (api, calls) = expiring(
+        vec![
+            denied(),
+            ok(json!({"access_token":"fresh","expires_in":300})),
+            who(),
+            ok(json!({"success":true})),
+        ],
+        false,
+    );
+    api.request(Request::Mark {
+        action: "markAsRead",
+        ids: &["1".into()],
+    })
+    .unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert_bearer(&calls[0], "access-initial");
+    assert_exchange(&calls[1], "refresh_token");
+    assert!(calls[2].starts_with("GET /v3/profile "));
+    assert_eq!(payload(&calls[0]), payload(&calls[3]));
+    assert_bearer(&calls[3], "fresh");
+}
+
+#[test]
+fn renewal_never_mixes_accounts_or_loops_on_invalid_grant() {
+    for replies in [
+        vec![denied(), ok(json!({"access_token":"next","id":"other"}))],
+        vec![
+            denied(),
+            ok(json!({"access_token":"next"})),
+            ok(json!({"id":"other"})),
+        ],
+        vec![denied(), ok(json!({"access_token":"next"})), denied()],
+        vec![denied(), denied()],
+        vec![
+            denied(),
+            response(
+                "400 Bad Request",
+                "Content-Type: application/json",
+                r#"{"error":"invalid_grant","info":"sensitive-test"}"#,
+            ),
+        ],
+    ] {
+        let n = replies.len();
+        let (api, calls) = expiring(replies, false);
+        let err = api
+            .request(Request::Mark {
+                action: "markAsRead",
+                ids: &["one".into()],
+            })
+            .unwrap_err();
+        assert!(err.is::<AuthRequired>());
+        assert!(!err.to_string().contains("sensitive-test"));
+        assert!(profile(&api).is_err());
+        assert_eq!(calls.lock().unwrap().len(), n);
+    }
+}
+
+#[test]
+fn retry_is_bounded_and_transient_errors_keep_the_session() {
+    let (api, calls) = expiring(
+        vec![denied(), ok(json!({"access_token":"fresh"})), denied()],
+        false,
+    );
+    assert!(profile(&api).unwrap_err().is::<AuthRequired>());
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    for error in [
+        "403 Forbidden",
+        "429 Too Many Requests",
+        "503 Service Unavailable",
+    ] {
+        let (api, calls) = expiring(
+            vec![
+                response(error, "Content-Type: application/json", "{}"),
+                who(),
+            ],
+            false,
+        );
+        let result = api.request(Request::Subscribe {
+            folder: "test",
+            key: "feed/test",
+        });
+        assert!(!result.unwrap_err().is::<AuthRequired>());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(profile(&api).unwrap(), "demo");
+    }
+    let (api, calls) = expiring(
+        vec![
+            response(
+                "503 Service Unavailable",
+                "Content-Type: application/json",
+                "{}",
+            ),
+            ok(json!({"access_token":"recovered"})),
+            who(),
+        ],
+        true,
+    );
+    assert!(!profile(&api).unwrap_err().is::<AuthRequired>());
+    assert_eq!(profile(&api).unwrap(), "demo");
+    assert_eq!(calls.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn access_only_does_not_attempt_to_renew() {
+    let (flow, state) = flow_and_state();
+    let url = Url::parse(&format!("{CALLBACK}?code=example&state={state}")).unwrap();
+    let (http, calls) = transport(vec![
+        ok(json!({"access_token":"access-only","expires_in":1800})),
+        denied(),
+    ]);
+    let api = flow.finish(&url).unwrap().redeem(http).unwrap();
+    assert!(!api.renewable());
+    assert!(profile(&api).unwrap_err().is::<AuthRequired>());
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    let (http, calls) = transport(vec![]);
+    let mut tokens = Tokens::access_only("expired").unwrap();
+    tokens.expires = Some(Instant::now());
+    let api = Session::new(http, None, tokens);
+    assert!(profile(&api).unwrap_err().is::<AuthRequired>());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[component]
+fn ReaderWithOAuthGrant() -> impl IntoElement {
+    window().id("main").content(|| {
+        let key="feed/https://example.test/sample.xml";
+        let folders=ok(json!([{"label":"Group","feeds":[{"id":key,"title":"Sample"}]}]));
+        let stories=ok(json!({"items":[{"id":"one","title":"Native story","origin":{"streamId":key},"unread":true}]}));
+        let (http,_)=transport(vec![
+            ok(json!({"access_token":"original","refresh_token":"first-refresh","expires_in":3600,"id":"demo"})),
+            who(),folders.clone(),stories.clone(),who(),
+            // The next manual sync sees an expired token, renews, verifies the
+            // account, then uploads a queued read mark.
+            denied(),ok(json!({"access_token":"replacement","expires_in":3600})),
+            who(),folders,stories,who(),who(),ok(json!({"success":true})),
+        ]);
+        let (flow,state)=flow_and_state();
+        let callback=Url::parse(&format!("{CALLBACK}?state={state}&code=synthetic")).unwrap();
+        let grant=flow.finish(&callback).unwrap();
+        let db=Library::open(std::path::Path::new(":memory:")).unwrap();
+        let reader=crate::state::State::new(db);
+        reader.login.set(true);
+        reader.authorize(async move {
+            nsh_core::prelude::blocking(move||grant.redeem(http)).await?
+        });
+        crate::ui::layout(reader)
+    })
+}
+
+#[test]
+fn oauth_sync_recovers_from_expiry_in_the_reader() {
+    let mut app =
+        nsh_testing::Headless::start(nsh_engine::EngineConfig::new(nsh_engine::Root::of::<
+            ReaderWithOAuthGrant,
+        >()))
+        .unwrap();
+    app.set_viewport(size(px(1260.), px(820.))).unwrap();
+    app.wait_for("已连接 Feedly，已同步最近 1 篇文章").unwrap();
+    app.wait_for("已连接 · 自动续期").unwrap();
+    app.press("Native story").unwrap();
+    app.wait_for("标为未读").unwrap();
+    app.press("同步 Feedly").unwrap();
+    app.wait_for("已同步 Feedly 最近 1 篇文章").unwrap();
+    app.wait_for("标为未读").unwrap();
+    app.press("断开").unwrap();
+    app.wait_for("登录 Feedly").unwrap();
+    app.wait_for("Native story").unwrap();
+}
+
+#[test]
+fn invalid_token_responses_are_sanitized() {
+    for reply in [
+        ok(json!({"error":"invalid_grant","error_description":"private-test"})),
+        ok(json!({"access_token":"private-test","expires_in":0})),
+        ok(json!({"access_token":"private-test","expires_in":-1})),
+        ok(json!({"access_token":"private-test","token_type":"not-bearer"})),
+        ok(json!({"refresh_token":"private-test"})),
+        response(
+            "302 Found",
+            "Location: https://example.test/",
+            "private-test",
+        ),
+        response("200 OK", "Content-Type: text/html", "private-test"),
+    ] {
+        let (flow, state) = flow_and_state();
+        let url = Url::parse(&format!("{CALLBACK}?code=x&state={state}")).unwrap();
+        let (http, requests) = transport(vec![reply]);
+        let error = flow.finish(&url).unwrap().redeem(http).err().unwrap();
+        assert!(!format!("{error:#}").contains("private-test"));
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 }

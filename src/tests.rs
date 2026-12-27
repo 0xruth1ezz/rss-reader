@@ -193,9 +193,13 @@ fn desktop_reading_flow() {
     app.press("标为未读").unwrap();
     app.wait_for("标为已读").unwrap();
     app.press("登录 Feedly").unwrap();
-    app.wait_for("登录完成，允许同步").unwrap();
-    app.press("登录完成，允许同步").unwrap();
-    app.wait_for("请先完成登录并返回 feedly.com").unwrap();
+    if crate::feedly::registration_available() {
+        app.press("使用访问令牌").unwrap();
+    }
+    app.wait_for("连接并同步").unwrap();
+    app.press("连接并同步").unwrap();
+    app.wait_for("请只输入 Feedly 签发的访问令牌，不要包含请求头或 Cookie")
+        .unwrap();
     app.wait_for("导入 OPML 到本地").unwrap();
     app.press("取消").unwrap();
     app.wait_for("Reading test").unwrap();
